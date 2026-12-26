@@ -90,10 +90,13 @@ async function handle(engine, action, params) {
             return values;
         }
         case 'profile':
-        case 'strings': {
+        case 'strings':
+        case 'symbols': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) throw new Error('Open the file before analyzing it.');
-            return action === 'profile' ? engine.profile(entry.buffer) : engine.strings(entry.buffer, params);
+            if (action === 'profile') return engine.profile(entry.buffer);
+            if (action === 'symbols') return engine.symbols(entry.buffer, params);
+            return engine.strings(entry.buffer, params);
         }
         case 'find': {
             const entry = side === 'comparison' ? comparison : primary;

@@ -1,0 +1,249 @@
+namespace binarylab
+
+@derive(Copy)
+priv struct PeSymbolLayout {
+    pub width: u64
+    pub headers_size: u64
+    pub sections: u64
+    pub section_count: u64
+    pub directories: u64
+    pub directory_count: u64
+}
+
+@derive(Copy)
+priv struct PeDirectory {
+    pub rva: u64
+    pub size: u64
+    pub offset: u64
+    pub length: u64
+}
+
+priv fn pe_symbol_layout(mut scan: SymbolScan, data: [u8]) -> Option<PeSymbolLayout> {
+    if data.len() < 64 { symbol_warning(mut scan, "Truncated DOS header."); return .None }
+    let p = number(data, 60, 4, true)
+    if !contains_range(data, p, 24) || !std.bytes.eq(data[p..p + 4], b"PE\x00\x00") {
+        symbol_warning(mut scan, "Invalid PE signature.")
+        return .None
+    }
+    let opt = p + 24
+    let size = number(data, p + 20, 2, true)
+    if size < 2 || !contains_range(data, opt, size) { symbol_warning(mut scan, "Truncated PE optional header."); return .None }
+    let magic = number(data, opt, 2, true)
+    if magic != 267 && magic != 523 { symbol_warning(mut scan, "Unsupported PE optional header."); return .None }
+    let wide = magic == 523
+    let dir = if wide { 112u64 } else { 96u64 }
+    if size < dir { symbol_warning(mut scan, "PE optional header has no data directory count."); return .None }
+    let claimed_dirs = number(data, opt + dir - 4, 4, true)
+    let available_dirs = (size - dir) / 8
+    if claimed_dirs > available_dirs { symbol_warning(mut scan, "PE data directory table is truncated.") }
+    let sections = opt + size
+    let claimed_sections = number(data, p + 6, 2, true)
+    let available_sections = (data.len() - sections) / 40
+    if claimed_sections > available_sections { symbol_warning(mut scan, "PE section table is truncated.") }
+    if claimed_sections > 512 { symbol_warning(mut scan, "RVA mapping is limited to the first 512 PE sections.") }
+    .Some(PeSymbolLayout {
+        width: if wide { 8u64 } else { 4u64 }, headers_size: number(data, opt + 60, 4, true),
+        sections: sections, section_count: std.num.min(std.num.min(claimed_sections, available_sections), 512u64),
+        directories: opt + dir, directory_count: std.num.min(claimed_dirs, available_dirs)
+    })
+}
+
+// Resolve a contiguous file-backed RVA range without treating virtual padding as file bytes.
+priv fn pe_rva(data: [u8], layout: PeSymbolLayout, rva: u64, needed: u64) -> Option<FileSpan> {
+    if rva == 0 || rva > 4294967295 { return .None }
+    if rva < layout.headers_size && rva < data.len() {
+        let length = std.num.min(layout.headers_size - rva, data.len() - rva)
+        if needed <= length { return .Some(FileSpan { offset: rva, length: length }) }
+    }
+    for i in 0..layout.section_count {
+        let s = layout.sections + i * 40
+        let base = number(data, s + 12, 4, true)
+        let raw_size = number(data, s + 16, 4, true)
+        let raw_at = number(data, s + 20, 4, true)
+        if rva < base || rva - base >= raw_size || raw_at == 0 || raw_at > data.len() { continue }
+        let delta = rva - base
+        if delta > data.len() - raw_at { continue }
+        let offset = raw_at + delta
+        let length = std.num.min(raw_size - delta, data.len() - offset)
+        if needed <= length { return .Some(FileSpan { offset: offset, length: length }) }
+    }
+    .None
+}
+
+priv fn pe_symbol_name(data: [u8], layout: PeSymbolLayout, rva: u64) -> Option<SymbolName> {
+    if rva == 0 { return .None }
+    match pe_rva(data, layout, rva, 1) {
+        .Some(span) => symbol_name(data, span.offset, span.length),
+        .None => .None
+    }
+}
+
+priv fn pe_directory(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout, index: u64, minimum: u64) -> Option<PeDirectory> {
+    if index >= layout.directory_count { return .None }
+    let at = layout.directories + index * 8
+    let rva = number(data, at, 4, true)
+    let size = number(data, at + 4, 4, true)
+    if rva == 0 && size == 0 { return .None }
+    if rva == 0 || size < minimum { symbol_warning(mut scan, "Invalid PE import or export directory size."); return .None }
+    match pe_rva(data, layout, rva, minimum) {
+        .None => { symbol_warning(mut scan, "A PE import or export directory RVA has no file backing."); .None }
+        .Some(span) => {
+            if size > span.length { symbol_warning(mut scan, "A PE import or export directory is truncated.") }
+            .Some(PeDirectory { rva: rva, size: size, offset: span.offset, length: std.num.min(size, span.length) })
+        }
+    }
+}
+
+priv fn pe_imports(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout) -> bool {
+    let directory = match pe_directory(mut scan, data, layout, 1, 20) { .Some(value) => value, .None => return false }
+    let descriptors = std.num.min(directory.length / 20, 4096u64)
+    let ordinal_flag = if layout.width == 8 { 9223372036854775808u64 } else { 2147483648u64 }
+    for i in 0..descriptors {
+        let d = directory.offset + i * 20
+        let original = number(data, d, 4, true)
+        let name_rva = number(data, d + 12, 4, true)
+        let first = number(data, d + 16, 4, true)
+        if original == 0 && name_rva == 0 && first == 0 && number(data, d + 4, 4, true) == 0 && number(data, d + 8, 4, true) == 0 { return false }
+        let lookup = if original != 0 { original } else { first }
+        let module = match pe_symbol_name(data, layout, name_rva) {
+            .Some(found) => found.text,
+            .None => { symbol_warning(mut scan, "A PE import descriptor has an invalid DLL name RVA."); "(invalid DLL name)" }
+        }
+        if lookup == 0 { symbol_warning(mut scan, "A PE import lookup table RVA is zero."); continue }
+        let table = match pe_rva(data, layout, lookup, layout.width) {
+            .Some(span) => span,
+            .None => { symbol_warning(mut scan, "A PE import lookup table has no file backing."); continue }
+        }
+        let count = std.num.min(table.length / layout.width, SYMBOL_SCAN_LIMIT)
+        let terminated = for j in 0..count {
+            let at = table.offset + j * layout.width
+            let raw = number(data, at, layout.width, true)
+            if raw == 0 { break true }
+            let name = "(invalid import name)"
+            let detail = "Name import"
+            if raw & ordinal_flag != 0 {
+                let ordinal = raw & 65535
+                name = "Ordinal ${ordinal}"
+                detail = "Import by ordinal"
+            } else {
+                match pe_rva(data, layout, raw, 3) {
+                    .Some(span) => {
+                        let hint = number(data, span.offset, 2, true)
+                        match symbol_name(data, span.offset + 2, span.length - 2) {
+                            .Some(found) => { name = found.text; detail = "Hint ${hint}" }
+                            .None => { symbol_warning(mut scan, "A PE import name is truncated.") }
+                        }
+                    }
+                    .None => { symbol_warning(mut scan, "A PE import name RVA has no file backing.") }
+                }
+            }
+            let iat_rva = first + j * layout.width
+            let target = empty_span()
+            if iat_rva > 4294967295 {
+                symbol_warning(mut scan, "A PE import address table RVA exceeds 32 bits.")
+            } else if first != 0 {
+                match pe_rva(data, layout, iat_rva, layout.width) {
+                    .Some(span) => { target = FileSpan { offset: span.offset, length: layout.width } }
+                    .None => {}
+                }
+            }
+            if collect_symbol(mut scan, SymbolEntry {
+                name: name, module: module.clone(), category: 1, detail: detail,
+                value: if first == 0 { "No IAT" } else if iat_rva > 4294967295 { "Invalid IAT RVA" } else { "IAT ${hex_value(iat_rva, 8)}" },
+                record_offset: at, record_length: layout.width, target_offset: target.offset, target_length: target.length
+            }) { return true }
+        } else { false }
+        if !terminated { symbol_warning(mut scan, "A PE import lookup table is unterminated or exceeds the scan limit.") }
+    }
+    symbol_warning(mut scan, "The PE import descriptor table is unterminated or exceeds the scan limit.")
+    false
+}
+
+priv fn pe_export_entry(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout, directory: PeDirectory, module: str, name: str, ordinal: u64, at: u64) -> bool {
+    let rva = number(data, at, 4, true)
+    if rva == 0 { return false }
+    let detail = "Ordinal ${ordinal}"
+    let target = empty_span()
+    if rva >= directory.rva && rva - directory.rva < directory.size {
+        match pe_rva(data, layout, rva, 1) {
+            .Some(span) => {
+                match symbol_name(data, span.offset, std.num.min(span.length, directory.size - (rva - directory.rva))) {
+                    .Some(forwarder) => {
+                        detail.push(" · Forwarder to ")
+                        detail.push(forwarder.text)
+                        target = FileSpan { offset: span.offset, length: forwarder.length }
+                    }
+                    .None => { symbol_warning(mut scan, "A PE export forwarder string is truncated.") }
+                }
+            }
+            .None => { symbol_warning(mut scan, "A PE export forwarder RVA has no file backing.") }
+        }
+    } else {
+        match pe_rva(data, layout, rva, 1) {
+            .Some(span) => { target = FileSpan { offset: span.offset, length: 1 } }
+            .None => {}
+        }
+    }
+    collect_symbol(mut scan, SymbolEntry {
+        name: name.clone(), module: module.clone(), category: 2, detail: detail,
+        value: "RVA ${hex_value(rva, 8)}", record_offset: at, record_length: 4,
+        target_offset: target.offset, target_length: target.length
+    })
+}
+
+priv fn pe_exports(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout) {
+    let directory = match pe_directory(mut scan, data, layout, 0, 40) { .Some(value) => value, .None => return }
+    let d = directory.offset
+    let base = number(data, d + 16, 4, true)
+    let functions = number(data, d + 20, 4, true)
+    let names = number(data, d + 24, 4, true)
+    if functions == 0 { return }
+    let functions_span = match pe_rva(data, layout, number(data, d + 28, 4, true), 4) {
+        .Some(span) => span,
+        .None => { symbol_warning(mut scan, "The PE export address table has no file backing."); return }
+    }
+    let count = std.num.min(std.num.min(functions, functions_span.length / 4), SYMBOL_SCAN_LIMIT)
+    if functions > count { symbol_warning(mut scan, "The PE export address table is truncated or exceeds the scan limit.") }
+    let module = match pe_symbol_name(data, layout, number(data, d + 12, 4, true)) {
+        .Some(found) => found.text, .None => ""
+    }
+    let named = Vec.with_capacity<u8>(count)
+    for _i in 0..count { named.push(0u8) }
+    if names > 0 {
+        let names_rva = number(data, d + 32, 4, true)
+        let ordinals_rva = number(data, d + 36, 4, true)
+        match pe_rva(data, layout, names_rva, 4) {
+            .Some(names_span) => {
+                match pe_rva(data, layout, ordinals_rva, 2) {
+                    .Some(ordinals_span) => {
+                        let name_count = std.num.min(std.num.min(names, names_span.length / 4), std.num.min(ordinals_span.length / 2, SYMBOL_SCAN_LIMIT))
+                        if names > name_count { symbol_warning(mut scan, "The PE export name or ordinal table is truncated or exceeds the scan limit.") }
+                        for i in 0..name_count {
+                            let index = number(data, ordinals_span.offset + i * 2, 2, true)
+                            if index >= count { symbol_warning(mut scan, "A PE export name has an invalid ordinal index."); continue }
+                            let name_rva = number(data, names_span.offset + i * 4, 4, true)
+                            let name = match pe_symbol_name(data, layout, name_rva) {
+                                .Some(found) => found.text,
+                                .None => { symbol_warning(mut scan, "A PE export name RVA is invalid."); continue }
+                            }
+                            named[index] = 1
+                            if pe_export_entry(mut scan, data, layout, directory, module, name, base + index, functions_span.offset + index * 4) { return }
+                        }
+                    }
+                    .None => { symbol_warning(mut scan, "The PE export ordinal table has no file backing.") }
+                }
+            }
+            .None => { symbol_warning(mut scan, "The PE export name table has no file backing.") }
+        }
+    }
+    for i in 0..count {
+        if named[i] != 0 { continue }
+        if pe_export_entry(mut scan, data, layout, directory, module, "Ordinal ${base + i}", base + i, functions_span.offset + i * 4) { return }
+    }
+}
+
+priv fn pe_symbols(mut scan: SymbolScan, data: [u8]) {
+    let layout = match pe_symbol_layout(mut scan, data) { .Some(value) => value, .None => return }
+    if (scan.category == 0 || scan.category == 1) && pe_imports(mut scan, data, layout) { return }
+    if scan.category == 0 || scan.category == 2 { pe_exports(mut scan, data, layout) }
+}

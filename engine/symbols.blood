@@ -1,0 +1,116 @@
+namespace binarylab
+
+pub const SYMBOL_PAGE_SIZE: u64 = 64
+pub const SYMBOL_SCAN_LIMIT: u64 = 131072
+priv const SYMBOL_NAME_LIMIT: u64 = 256
+priv const SYMBOL_SECTION_LIMIT: u64 = 4096
+
+@derive(std.Json)
+pub struct SymbolEntry {
+    pub name: str
+    pub module: str
+    pub category: u32
+    pub detail: str
+    pub value: str
+    pub record_offset: u64
+    pub record_length: u64
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+@derive(std.Json)
+pub struct SymbolPage {
+    pub format: str
+    pub entries: Vec<SymbolEntry>
+    pub warnings: Vec<str>
+    pub next: u32
+}
+
+priv struct SymbolScan {
+    pub page: SymbolPage
+    pub from: u64
+    pub seen: u64
+    pub category: u32
+    pub query: str
+}
+
+@derive(Copy)
+priv struct FileSpan {
+    pub offset: u64
+    pub length: u64
+}
+
+priv struct SymbolName {
+    pub text: str
+    pub length: u64
+}
+
+priv fn empty_span() -> FileSpan { FileSpan { offset: 0, length: 0 } }
+
+priv fn symbol_warning(mut scan: SymbolScan, warning: str) {
+    for existing in 0..scan.page.warnings.len() {
+        if scan.page.warnings[existing] == warning { return }
+    }
+    if scan.page.warnings.len() < 32 { scan.page.warnings.push(warning.clone()) }
+}
+
+priv fn collect_symbol(mut scan: SymbolScan, move entry: SymbolEntry) -> bool {
+    if scan.seen >= SYMBOL_SCAN_LIMIT {
+        symbol_warning(mut scan, "Only the first 131,072 symbol entries are scanned.")
+        return true
+    }
+    let position = scan.seen
+    scan.seen += 1
+    if position < scan.from || (scan.category != 0 && scan.category != entry.category) { return false }
+    if scan.query != "" && !std.text.contains(entry.name, scan.query) && !std.text.contains(entry.module, scan.query) {
+        return false
+    }
+    if scan.page.entries.len() >= SYMBOL_PAGE_SIZE {
+        scan.page.next = position.to_u32()
+        return true
+    }
+    scan.page.entries.push(move entry)
+    false
+}
+
+// Scan only a bounded prefix of an untrusted string table entry.
+priv fn symbol_name(data: [u8], offset: u64, available: u64) -> Option<SymbolName> {
+    if available == 0 || !contains_range(data, offset, available) { return .None }
+    let limit = offset + std.num.min(available, SYMBOL_NAME_LIMIT)
+    let end = std.bytes.find_byte(data, offset, limit, 0)
+    if end == limit && available <= SYMBOL_NAME_LIMIT { return .None }
+    let text = std.text.from_utf8_lossy(data[offset..end])
+    if end == limit { text.push("…") }
+    .Some(SymbolName { text: text, length: end - offset + if end < limit { 1u64 } else { 0u64 } })
+}
+
+pub fn inspect_symbols(data: [u8], from: u64, category: u32, query: str) -> SymbolPage {
+    let scan = SymbolScan {
+        page: SymbolPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND },
+        from: from, seen: 0, category: category, query: query.clone()
+    }
+    if data.len() > MAX_FILE_BYTES || from > SYMBOL_SCAN_LIMIT || category > 3 || query.len() > 512 {
+        symbol_warning(mut scan, "Symbol scan settings exceed the supported limits.")
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x7fELF") {
+        scan.page.format = "ELF"
+        elf_symbols(mut scan, data)
+    } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
+        scan.page.format = "PE"
+        pe_symbols(mut scan, data)
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x00asm") {
+        scan.page.format = "WASM"
+        wasm_symbols(mut scan, data)
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"BPS1") {
+        scan.page.format = "BPS"
+    }
+    scan.page
+}
+
+@export("bl_symbols") pub fn export_symbols(data: [u8], from: u32, category: u32, query: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_symbols(data, from.to_u64(), category, std.text.from_utf8_lossy(query))
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

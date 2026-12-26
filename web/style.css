@@ -182,3 +182,11 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .patch-direction select { font-size: 12px; min-width: 88px; }
 #create-bps { width: 100%; }
 .patch-actions { margin-top: 8px; flex-wrap: wrap; }
+.structure-switch { margin-bottom: 14px; }
+#symbols-status.error { color: var(--danger); }
+.symbol-entry { border-bottom: 1px solid var(--line); padding-bottom: 9px; }
+.symbol-entry .symbol-record { border-bottom: 0; gap: 5px; }
+.symbol-name { font: 12px/1.5 var(--mono); overflow-wrap: anywhere; min-width: 0; color: var(--text); }
+.symbol-entry .symbol-module { color: var(--accent); }
+.symbol-target { max-width: 100%; font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; }
+#symbols-page { color: var(--muted); font: 11px var(--mono); text-align: center; }

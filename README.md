@@ -1,11 +1,12 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits, difference detection, string extraction and byte histograms execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits, difference detection, string extraction, byte histograms and symbol table decoding execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
 
 ## Features
 
 - Open any file up to 64 MiB, navigate offsets in hexadecimal or decimal, select ranges, and copy bytes as hexadecimal.
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
+- Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
 - Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
@@ -16,6 +17,16 @@ A browser-based binary inspector, hex editor, and positional comparison tool. Th
 - Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
 
 Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison uses matching offsets. Insertions can shift subsequent comparisons. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+
+## Linkage inspection
+
+Open **Structure → Symbols** for either loaded file. Choose all entries, imports, exports or other symbols, and optionally enter a case-sensitive substring of the displayed name or module. Select a symbol to highlight its encoded table entry. A **Target** button appears when the referenced bytes can be resolved within the file.
+
+- [ELF](https://gabi.xinuos.com/v42/elf/05-symtab.html) supports section-backed static and dynamic symbol tables in both classes and byte orders, including extended section indexes and section-relative addresses in relocatable objects. Dynamic externally visible definitions and undefined references are grouped as exports and imports. Static symbols and locally visible entries are grouped as other symbols.
+- [PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) supports regular import lookup and address tables, named and ordinal imports, named and ordinal-only exports, aliases and forwarder strings. Addresses are resolved through file-backed sections.
+- [WebAssembly](https://webassembly.github.io/spec/core/binary/modules.html) supports core import and export vectors for functions, tables, memories, globals and tags. Defined function exports can navigate to their encoded code bodies.
+
+The worker scans at most 131,072 symbol entries, in pages of 64 matches. Displayed names are bounded to 256-byte previews. ELF and WebAssembly search the first 4,096 sections. PE RVA mapping uses the first 512 sections. Tables are read on demand and refreshed after edits.
 
 ## Binary patches
 
@@ -50,10 +61,13 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/formats.blood` — structural decoding and JSON reports.
 - `engine/analysis.blood` — bounded byte histograms and string extraction.
 - `engine/patches.blood` — checked BPS delta encoding, decoding and CRC32 verification.
+- `engine/symbols.blood` — bounded symbol pagination and filtering.
+- `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
 - `web/app.js` — browser interactions, virtual rendering and presentation.
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
+- `web/symbols.js` — symbol filtering, pagination and navigation.
 - `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.
 
 There is no application server, database, upload endpoint, telemetry, or external runtime dependency. The WebAssembly module has no host imports. The build outputs static files in `dist/`.

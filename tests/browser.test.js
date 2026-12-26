@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, inspection, comparison, analysis, BPS patches, download and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, inspection, comparison, analysis, symbols, BPS patches, download and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -237,6 +237,85 @@ test('browser end-to-end editing, inspection, comparison, analysis, BPS patches,
     await page.locator('#file-name').getByText('forward.bps', { exact: true }).waitFor();
     await page.locator('#structure-report').getByText('BPS1 · Binary patch', { exact: true }).waitFor();
     await page.locator('#structure-report').getByText('Source CRC32', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const elfSymbols = elfSymbolFixture();
+    await page.locator('#file').setInputFiles({ name: 'symbols.elf', mimeType: 'application/octet-stream', buffer: elfSymbols });
+    await page.locator('#file-name').getByText('symbols.elf', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Symbols', exact: true }).click();
+    const defined = page.locator('.symbol-entry').filter({ has: page.getByText('defined', { exact: true }) });
+    await defined.getByText('defined', { exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('0x000004E0'));
+    await defined.locator('.symbol-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('0x00000408'));
+    assert.equal(await page.locator('.byte[data-side="primary"][data-offset="1032"]').textContent(), '90');
+
+    async function filterSymbols(category, query) {
+        await page.locator('#symbols-category').selectOption(category);
+        await page.locator('#symbols-query').fill(query);
+        await page.locator('#symbols-scan').click();
+        await page.waitForFunction(() => /entr(?:y|ies) ·/.test(document.getElementById('symbols-status').textContent));
+    }
+    await filterSymbols('1', 'external');
+    assert.equal(await page.locator('.symbol-entry').count(), 1);
+    await page.locator('.symbol-name').getByText('external', { exact: true }).waitFor();
+    await filterSymbols('0', 'defined');
+    await page.locator('.symbol-name').getByText('defined', { exact: true }).waitFor();
+    await page.locator('#jump').fill('1110');
+    await page.locator('#jump-form').getByRole('button', { name: 'Go' }).click();
+    await page.locator('#edit-mode').selectOption('overwrite');
+    await page.locator('#patch').fill('58');
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#symbols-results').getByText('No matching symbol entries.').waitFor();
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.locator('.symbol-name').getByText('defined', { exact: true }).waitFor();
+
+    const peSymbols = peSymbolFixture();
+    await page.locator('#comparison-file').setInputFiles({ name: 'symbols.dll', mimeType: 'application/octet-stream', buffer: peSymbols });
+    await page.locator('#comparison-name').getByText('symbols.dll', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await filterSymbols('0', '');
+    await page.locator('.symbol-name').getByText('Imported', { exact: true }).waitFor();
+    const forwarded = page.locator('.symbol-entry').filter({ has: page.getByText('Forward', { exact: true }) });
+    await forwarded.locator('.symbol-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x000003B0'));
+    await filterSymbols('1', 'LIB.dll');
+    assert.equal(await page.locator('.symbol-entry').count(), 2);
+    await page.locator('.symbol-name').getByText('Ordinal 42', { exact: true }).waitFor();
+
+    const wasmSymbols = wasmSymbolFixture();
+    await page.locator('#file').setInputFiles({ name: 'linkage.wasm', mimeType: 'application/octet-stream', buffer: wasmSymbols });
+    await page.locator('#file-name').getByText('linkage.wasm', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await filterSymbols('2', 'run');
+    const run = page.locator('.symbol-entry').filter({ has: page.getByText('run', { exact: true }) });
+    await run.locator('.symbol-target').click();
+    await page.waitForFunction(offset => document.getElementById('selection-label').textContent.includes('0x' + offset.toString(16).toUpperCase().padStart(8, '0')), wasmSymbols.length - 2);
+    await filterSymbols('1', 'módulo');
+    await page.locator('.symbol-name').getByText('ação', { exact: true }).waitFor();
+
+    const many = wasmManyExportsFixture(140);
+    await page.locator('#file').setInputFiles({ name: 'many.wasm', mimeType: 'application/octet-stream', buffer: many });
+    await page.locator('#file-name').getByText('many.wasm', { exact: true }).waitFor();
+    await filterSymbols('2', '');
+    await page.locator('.symbol-name').getByText('symbol-000', { exact: true }).waitFor();
+    await page.locator('#symbols-next').click();
+    await page.locator('.symbol-name').getByText('symbol-064', { exact: true }).waitFor();
+    await page.locator('#symbols-next').click();
+    await page.locator('.symbol-name').getByText('symbol-139', { exact: true }).waitFor();
+    assert.equal(await page.locator('#symbols-next').isDisabled(), true);
+    await page.locator('#symbols-previous').click();
+    await page.locator('.symbol-name').getByText('symbol-064', { exact: true }).waitFor();
+    await filterSymbols('2', 'symbol-139');
+    assert.equal(await page.locator('.symbol-entry').count(), 1);
+    if (process.env.BINARYLAB_SYMBOLS_SCREENSHOT) {
+        await page.screenshot({ path: process.env.BINARYLAB_SYMBOLS_SCREENSHOT, fullPage: true });
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.locator('.symbol-name').getByText('symbol-139', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });

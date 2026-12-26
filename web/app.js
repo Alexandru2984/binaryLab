@@ -1,5 +1,6 @@
 import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
 import { setupAnalysis } from './analysis.js';
+import { setupSymbols } from './symbols.js';
 
 const $ = id => document.getElementById(id);
 const worker = new Worker(new URL('./engine-worker.js', import.meta.url), { type: 'module' });
@@ -55,7 +56,7 @@ function element(tag, className = '', text = '') {
 const hex = (value, width = 8) => '0x' + value.toString(16).toUpperCase().padStart(width, '0');
 const bytesLabel = n => n.toLocaleString('en-US') + ' B';
 const totalLength = () => Math.max(state.primary?.length ?? 0, state.comparison?.length ?? 0);
-const analysis = setupAnalysis({
+const inspectorOptions = {
     rpc, getState: () => state, element, hex, bytesLabel,
     reportError: error => status(error.message, true),
     selectRange: async (side, offset, length) => {
@@ -64,7 +65,9 @@ const analysis = setupAnalysis({
         await selectOffset(offset, side, false, offset + length - 1);
         status('Selected ' + bytesLabel(length) + ' at ' + hex(offset) + '.');
     }
-});
+};
+const analysis = setupAnalysis(inspectorOptions);
+const symbols = setupSymbols(inspectorOptions);
 
 const selectedFile = () => state[selection.side];
 const range = () => {
@@ -142,6 +145,7 @@ function updateMetadata(next) {
     lastDiff = null;
     renderHeading();
     renderStructure();
+    symbols.reset();
     renderDiff();
     analysis.reset();
     updateSelection();
@@ -366,6 +370,7 @@ function showTab(tab) {
     });
     if (tab === 'value') renderValues();
     analysis.setActive(tab === 'analysis');
+    symbols.setActive(tab === 'structure');
 }
 document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
 
@@ -439,7 +444,7 @@ function renderStructure() {
     if (!report.fields.length && !report.regions.length) nodes.push(element('p', 'small-note', 'Open the hex view and data inspector to explore raw bytes.'));
     host.replaceChildren(...nodes);
 }
-$('structure-side').onchange = renderStructure;
+$('structure-side').onchange = () => { renderStructure(); symbols.reset(); };
 
 function renderDiff() {
     const host = $('diff-report');

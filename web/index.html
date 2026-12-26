@@ -66,7 +66,19 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button></div>
             <div id="structure-report"></div>
+            <div id="structure-symbols" hidden>
+              <form id="symbols-form" class="strings-form">
+                <label for="symbols-category">Category</label><select id="symbols-category"><option value="0">All entries</option><option value="1">Imports</option><option value="2">Exports</option><option value="3">Other symbols</option></select>
+                <label for="symbols-query">Contains</label><input id="symbols-query" maxlength="128" placeholder="Name or module" spellcheck="false">
+                <button id="symbols-scan" class="button compact primary" type="submit">Filter symbols</button>
+              </form>
+              <p id="symbols-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="symbols-warnings"></div>
+              <div id="symbols-results"></div>
+              <div class="strings-pages"><button id="symbols-previous" class="button compact" disabled>‹ Previous</button><span id="symbols-page"></span><button id="symbols-next" class="button compact" disabled>Next ›</button></div>
+            </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>
             <div class="section-title"><h2>File analysis</h2><select id="analysis-side" aria-label="Analyze file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>

@@ -1,0 +1,151 @@
+import { NOT_FOUND } from './engine.js';
+
+const categories = ['', 'Import', 'Export', 'Symbol'];
+
+export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel }) {
+    const $ = id => document.getElementById(id);
+    const form = $('symbols-form');
+    const status = $('symbols-status');
+    const results = $('symbols-results');
+    const warnings = $('symbols-warnings');
+    let active = false;
+    let mode = 'headers';
+    let generation = 0;
+    let loading = false;
+    let dirty = false;
+    let settings = { category: 0, query: '' };
+    let pages = [0];
+    let next = NOT_FOUND;
+
+    function notice(message, error = false) {
+        status.textContent = message;
+        status.classList.toggle('error', error);
+    }
+
+    function pagination() {
+        $('symbols-previous').disabled = loading || dirty || pages.length <= 1;
+        $('symbols-next').disabled = loading || dirty || next === NOT_FOUND;
+        $('symbols-scan').disabled = loading;
+        $('symbols-page').textContent = 'Page ' + pages.length;
+    }
+
+    function render(page, side) {
+        const nodes = [];
+        for (const entry of page.entries) {
+            const row = element('div', 'symbol-entry');
+            const button = element('button', 'structure-row symbol-record');
+            button.type = 'button';
+            const title = element('span', 'field-line');
+            title.append(element('strong', 'symbol-name', entry.name || '(empty name)'), element('span', 'field-value', categories[entry.category]));
+            button.append(title);
+            if (entry.module) button.append(element('small', 'symbol-module', entry.module));
+            button.append(element('small', '', entry.detail),
+                element('small', '', entry.value + ' · Entry ' + hex(entry.record_offset)));
+            button.onclick = () => selectRange(side, entry.record_offset, entry.record_length).catch(reportError);
+            row.append(button);
+            if (entry.target_length && (entry.target_offset !== entry.record_offset || entry.target_length !== entry.record_length)) {
+                const target = element('button', 'button compact symbol-target', 'Target ' + hex(entry.target_offset) + ' · ' + bytesLabel(entry.target_length));
+                target.type = 'button';
+                target.onclick = () => selectRange(side, entry.target_offset, entry.target_length).catch(reportError);
+                row.append(target);
+            }
+            nodes.push(row);
+        }
+        if (!nodes.length) {
+            const supported = ['ELF', 'PE', 'WASM'].includes(page.format);
+            nodes.push(element('p', 'small-note', supported ? 'No matching symbol entries.' : 'Linkage tables are available for ELF, PE and WebAssembly.'));
+        }
+        results.replaceChildren(...nodes);
+        if (page.warnings.length) {
+            const list = element('div', 'warnings');
+            for (const message of page.warnings) list.append(element('p', '', message));
+            warnings.replaceChildren(list);
+        } else warnings.replaceChildren();
+    }
+
+    async function refresh() {
+        if (!active || mode !== 'symbols') return;
+        const version = ++generation;
+        const side = $('structure-side').value;
+        if (!getState()[side]) return;
+        loading = true;
+        next = NOT_FOUND;
+        results.replaceChildren();
+        warnings.replaceChildren();
+        notice('Reading symbol tables…');
+        pagination();
+        try {
+            const page = await rpc('symbols', { side, from: pages.at(-1), ...settings });
+            if (version !== generation) return;
+            next = page.next;
+            render(page, side);
+            notice(dirty ? 'Filter to apply the updated settings.' : page.entries.length + (page.entries.length === 1 ? ' entry · ' : ' entries · ') + (next === NOT_FOUND ? 'end of results' : 'more results available'));
+        } catch (error) {
+            if (version === generation) notice(error.message, true);
+        } finally {
+            if (version === generation) {
+                loading = false;
+                pagination();
+            }
+        }
+    }
+
+    function reset() {
+        generation++;
+        pages = [0];
+        next = NOT_FOUND;
+        loading = false;
+        results.replaceChildren();
+        warnings.replaceChildren();
+        pagination();
+        refresh();
+    }
+
+    function setActive(value) {
+        if (value === active) return;
+        active = value;
+        generation++;
+        loading = false;
+        if (active) refresh();
+    }
+
+    document.querySelectorAll('[data-structure-view]').forEach(button => {
+        button.onclick = () => {
+            if (button.dataset.structureView === mode) return;
+            mode = button.dataset.structureView;
+            for (const choice of document.querySelectorAll('[data-structure-view]')) {
+                const selected = choice.dataset.structureView === mode;
+                choice.classList.toggle('active', selected);
+                choice.setAttribute('aria-pressed', String(selected));
+            }
+            $('structure-report').hidden = mode !== 'headers';
+            $('structure-symbols').hidden = mode !== 'symbols';
+            generation++;
+            loading = false;
+            refresh();
+        };
+    });
+    form.oninput = () => {
+        dirty = true;
+        pagination();
+        if (!loading) notice('Filter to apply the updated settings.');
+    };
+    form.onsubmit = event => {
+        event.preventDefault();
+        if (loading) return;
+        settings = { category: Number($('symbols-category').value), query: $('symbols-query').value };
+        dirty = false;
+        reset();
+    };
+    $('symbols-previous').onclick = () => {
+        if (loading || dirty || pages.length <= 1) return;
+        pages.pop();
+        refresh();
+    };
+    $('symbols-next').onclick = () => {
+        if (loading || dirty || next === NOT_FOUND) return;
+        pages.push(next);
+        refresh();
+    };
+    return { reset, setActive };
+}

@@ -54,3 +54,205 @@ export function peFixture(wide = true) {
 }
 
 export const wasmFixture = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 4, 3, 102, 111, 111, 1, 1, 0);
+
+export function elfSymbolFixture(wide = true, little = true, relocatable = false, extendedCount = false) {
+    const bytes = Buffer.alloc(2048);
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const word = wide ? 8 : 4;
+    const stride = wide ? 64 : 40;
+    const entrySize = wide ? 24 : 16;
+    const write = (offset, value, width) => {
+        if (width === 8) v.setBigUint64(offset, BigInt(value), little);
+        else if (width === 4) v.setUint32(offset, value, little);
+        else if (width === 2) v.setUint16(offset, value, little);
+        else v.setUint8(offset, value);
+    };
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, wide ? 2 : 1, little ? 1 : 2, 1]);
+    write(16, relocatable ? 1 : 3, 2);
+    write(18, wide ? 62 : 3, 2);
+    write(20, 1, 4);
+    const tail = 24 + 3 * word;
+    write(24 + 2 * word, 64, word);
+    write(tail + 4, wide ? 64 : 52, 2);
+    write(tail + 10, stride, 2);
+    write(tail + 12, extendedCount ? 0 : 8, 2);
+    const section = (index, type, address, offset, size, link = 0, entries = 0, flags = 0) => {
+        const s = 64 + index * stride;
+        write(s + 4, type, 4);
+        write(s + 8, flags, word);
+        write(s + 8 + word, address, word);
+        write(s + 8 + word * 2, offset, word);
+        write(s + 8 + word * 3, size, word);
+        write(s + 8 + word * 4, link, 4);
+        write(s + 16 + word * 5, entries, word);
+    };
+    if (extendedCount) section(0, 0, 0, 0, 8);
+    const address = relocatable ? 0 : 0x1000;
+    section(1, 1, address, 1024, 64, 0, 0, 6);
+    bytes.fill(0x90, 1024, 1088);
+    const dynamicNames = Buffer.from('\0external\0defined\0hidden\0zero\0tls\0');
+    bytes.set(dynamicNames, 1100);
+    section(2, 3, 0, 1100, dynamicNames.length);
+    section(3, 11, 0, 1200, 6 * entrySize, 2, entrySize);
+    const staticNames = Buffer.from('\0local_data\0extended\0unresolved\0');
+    bytes.set(staticNames, 1400);
+    section(4, 3, 0, 1400, staticNames.length);
+    section(5, 2, 0, 1500, 4 * entrySize, 4, entrySize);
+    section(6, 8, relocatable ? 0 : 0x2000, 0, 64, 0, 0, 3);
+    section(7, 18, 0, 1700, 16, 5, 4);
+    write(1700 + 2 * 4, 1, 4);
+    const symbol = (table, strings, index, name, info, other, shndx, value, size) => {
+        const s = table + index * entrySize;
+        const infoAt = s + (wide ? 4 : 12);
+        const valueAt = s + (wide ? 8 : 4);
+        write(s, strings.indexOf(Buffer.from(name)), 4);
+        write(infoAt, info, 1);
+        write(infoAt + 1, other, 1);
+        write(infoAt + 2, shndx, 2);
+        write(valueAt, value, word);
+        write(valueAt + word, size, word);
+    };
+    symbol(1200, dynamicNames, 1, 'external', 0x12, 0, 0, 0, 0);
+    symbol(1200, dynamicNames, 2, 'defined', 0x12, 0, 1, address + 8, 4);
+    symbol(1200, dynamicNames, 3, 'hidden', 0x12, 2, 1, address + 16, 0);
+    symbol(1200, dynamicNames, 4, 'zero', 0x11, 0, 6, relocatable ? 0 : 0x2000, 8);
+    symbol(1200, dynamicNames, 5, 'tls', 0x16, 0, 1, 4, 4);
+    symbol(1500, staticNames, 1, 'local_data', 0x01, 0, 1, address + 12, 2);
+    symbol(1500, staticNames, 2, 'extended', 0x12, 0, 65535, address + 20, 4);
+    symbol(1500, staticNames, 3, 'unresolved', 0x12, 0, 0, 0, 0);
+    return bytes;
+}
+
+export function peSymbolFixture(wide = true) {
+    const bytes = Buffer.alloc(4096);
+    const width = wide ? 8 : 4;
+    const opt = 88;
+    const optSize = wide ? 240 : 224;
+    const dir = opt + (wide ? 112 : 96);
+    const section = opt + optSize;
+    const off = rva => 512 + rva - 0x1000;
+    const u16 = (at, value) => bytes.writeUInt16LE(value, at);
+    const u32 = (at, value) => bytes.writeUInt32LE(value, at);
+    const text = (rva, value) => bytes.write(value + '\0', off(rva));
+    bytes.set([77, 90]);
+    u32(60, 64);
+    bytes.set([80, 69, 0, 0], 64);
+    u16(68, wide ? 0x8664 : 0x14c);
+    u16(70, 1);
+    u16(84, optSize);
+    u16(opt, wide ? 0x20b : 0x10b);
+    u32(opt + 60, 512);
+    u32(dir - 4, 16);
+    u32(dir, 0x1100);
+    u32(dir + 4, 0x100);
+    u32(dir + 8, 0x1300);
+    u32(dir + 12, 40);
+    bytes.write('.data', section);
+    u32(section + 8, bytes.length - 512);
+    u32(section + 12, 0x1000);
+    u32(section + 16, bytes.length - 512);
+    u32(section + 20, 512);
+
+    const e = off(0x1100);
+    u32(e + 12, 0x1150);
+    u32(e + 16, 7);
+    u32(e + 20, 4);
+    u32(e + 24, 3);
+    u32(e + 28, 0x1160);
+    u32(e + 32, 0x1170);
+    u32(e + 36, 0x1180);
+    text(0x1150, 'TEST.dll');
+    [0x1500, 0x11b0, 0x1510, 0].forEach((value, i) => u32(off(0x1160) + i * 4, value));
+    [0x1190, 0x1198, 0x11a0].forEach((value, i) => u32(off(0x1170) + i * 4, value));
+    [0, 0, 1].forEach((value, i) => u16(off(0x1180) + i * 2, value));
+    text(0x1190, 'Alpha');
+    text(0x1198, 'Alias');
+    text(0x11a0, 'Forward');
+    text(0x11b0, 'OTHER.Run');
+    bytes[off(0x1500)] = 0xc3;
+    bytes[off(0x1510)] = 0xc3;
+
+    const i = off(0x1300);
+    u32(i, 0x1340);
+    u32(i + 12, 0x1380);
+    u32(i + 16, 0x1360);
+    const ordinal = (wide ? 1n << 63n : 1n << 31n) | 42n;
+    for (const rva of [0x1340, 0x1360]) {
+        [0x13a0n, ordinal, 0n].forEach((value, j) => {
+            const at = off(rva) + width * j;
+            if (wide) bytes.writeBigUInt64LE(value, at);
+            else u32(at, Number(value));
+        });
+    }
+    text(0x1380, 'LIB.dll');
+    u16(off(0x13a0), 9);
+    text(0x13a2, 'Imported');
+    return bytes;
+}
+
+function wasmNumber(value) {
+    const bytes = [];
+    let n = BigInt(value);
+    do {
+        const low = Number(n & 127n);
+        n >>= 7n;
+        bytes.push(n ? low | 128 : low);
+    } while (n);
+    return Buffer.from(bytes);
+}
+
+function wasmName(value) {
+    const bytes = Buffer.from(value);
+    return Buffer.concat([wasmNumber(bytes.length), bytes]);
+}
+
+function wasmVector(items) {
+    return Buffer.concat([wasmNumber(items.length), ...items.map(item => Buffer.from(item))]);
+}
+
+function wasmSection(id, items) {
+    const payload = wasmVector(items);
+    return Buffer.concat([Buffer.of(id), wasmNumber(payload.length), payload]);
+}
+
+function wasmImport(module, name, descriptor) {
+    return Buffer.concat([wasmName(module), wasmName(name), Buffer.from(descriptor)]);
+}
+
+function wasmExport(name, kind, index) {
+    return Buffer.concat([wasmName(name), Buffer.of(kind), wasmNumber(index)]);
+}
+
+export function wasmSymbolFixture() {
+    return Buffer.concat([
+        Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
+        wasmSection(1, [[0x60, 0, 0]]),
+        wasmSection(2, [
+            wasmImport('env', 'log', [0, 0]),
+            wasmImport('env', 'table', [1, 0x70, 1, 2, 4]),
+            wasmImport('env', 'memory', [2, 3, 1, 2]),
+            wasmImport('env', 'global', [3, 0x7f, 1]),
+            wasmImport('env', 'tag', [4, 0, 0]),
+            wasmImport('módulo', 'ação', [3, 0x7c, 0]),
+            wasmImport('env', 'wideMemory', [2, 5, 1, 2]),
+            wasmImport('env', 'typedTable', [1, 0x63, 0, 0, 1])
+        ]),
+        wasmSection(3, [[0]]),
+        wasmSection(7, [
+            wasmExport('run', 0, 1), wasmExport('log', 0, 0), wasmExport('table', 1, 0),
+            wasmExport('memory', 2, 0), wasmExport('global', 3, 0), wasmExport('tag', 4, 0)
+        ]),
+        wasmSection(10, [[2, 0, 0x0b]])
+    ]);
+}
+
+export function wasmManyExportsFixture(count, repetitive = false) {
+    const entries = Array.from({ length: count }, (_, i) => wasmExport(repetitive ? 'A' : 'symbol-' + String(i).padStart(3, '0'), 0, 0));
+    return Buffer.concat([
+        Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
+        wasmSection(1, [[0x60, 0, 0]]),
+        wasmSection(3, [[0]]),
+        wasmSection(7, entries),
+        wasmSection(10, [[2, 0, 0x0b]])
+    ]);
+}

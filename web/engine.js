@@ -131,6 +131,25 @@ export class BinaryEngine {
         }
     }
 
+    symbols(buffer, { from = 0, category = 0, query = '' } = {}) {
+        if (!Number.isInteger(from) || from < 0 || from > 131072 || ![0, 1, 2, 3].includes(category) ||
+            typeof query !== 'string') throw new Error('Invalid symbol scan settings.');
+        const bytes = new TextEncoder().encode(query);
+        if (bytes.length > 512) throw new Error('Symbol filters are limited to 512 UTF-8 bytes.');
+        const filter = this.upload(bytes);
+        let output;
+        try {
+            output = this.allocate(512 * 1024);
+            const size = this.exports.bl_symbols(buffer.ptr, buffer.length, from, category,
+                filter.ptr, filter.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The symbol report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(filter);
+        }
+    }
+
     uint(buffer, offset, width, little) {
         if (offset < 0 || offset + width > buffer.length) return null;
         return BigInt.asUintN(64, this.exports.bl_uint(buffer.ptr, buffer.length, offset, width, +little));
