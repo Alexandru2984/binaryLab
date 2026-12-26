@@ -66,7 +66,7 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -94,6 +94,23 @@
               <div id="wasm-code-warnings"></div>
               <div id="wasm-code-results"></div>
               <div class="strings-pages"><button id="wasm-previous" class="button compact" disabled>‹ Previous</button><span id="wasm-page"></span><button id="wasm-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-addresses" hidden>
+              <div id="address-image"></div>
+              <form id="address-form" class="strings-form">
+                <label for="address-kind">Resolve</label>
+                <select id="address-kind"><option value="va">Virtual address</option><option value="rva">Relative VA (PE)</option><option value="offset">File offset</option></select>
+                <label for="address-value">Value</label><input id="address-value" maxlength="20" placeholder="0x... or decimal" spellcheck="false" autocomplete="off">
+                <button class="button compact primary" id="address-resolve" type="submit">Resolve address</button>
+              </form>
+              <div class="address-actions"><button class="button compact" id="address-entry" type="button">Resolve entry point</button><button class="button compact" id="address-selection" type="button">Use selected offset</button></div>
+              <p id="address-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="address-results"></div>
+              <div id="address-warnings"></div>
+              <details id="address-ranges" class="address-ranges" open>
+                <summary id="address-range-summary">Mapped ranges</summary>
+                <div id="address-regions"></div>
+              </details>
             </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>

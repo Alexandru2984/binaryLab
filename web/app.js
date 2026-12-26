@@ -2,6 +2,7 @@ import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engi
 import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
 import { setupWasmCode } from './wasm-code.js';
+import { setupAddresses } from './addresses.js';
 import { setupAlignment } from './alignment.js';
 import { setupSearch } from './search.js';
 import { parseHex, parseSearchPattern } from './patterns.js';
@@ -62,6 +63,7 @@ const bytesLabel = n => n.toLocaleString('en-US') + ' B';
 const totalLength = () => Math.max(state.primary?.length ?? 0, state.comparison?.length ?? 0);
 const inspectorOptions = {
     rpc, getState: () => state, element, hex, bytesLabel,
+    getSelection: () => ({ side: selection.side, ...range() }),
     reportError: error => status(error.message, true),
     selectRange: async (side, offset, length) => {
         if (busy) return;
@@ -72,7 +74,8 @@ const inspectorOptions = {
 };
 const analysis = setupAnalysis(inspectorOptions);
 const codeView = setupWasmCode(inspectorOptions);
-const symbols = setupSymbols({ ...inspectorOptions, codeView });
+const addressView = setupAddresses(inspectorOptions);
+const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView });
 const alignment = setupAlignment({
     ...inspectorOptions,
     getBusy: () => busy,

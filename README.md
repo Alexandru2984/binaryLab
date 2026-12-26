@@ -1,12 +1,13 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
 - Open any file up to 64 MiB, navigate offsets in hexadecimal or decimal, select ranges, and copy bytes as hexadecimal.
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
+- Map ELF virtual addresses and PE virtual addresses/RVAs to file offsets in both directions. Inspect loadable ranges, permissions, entry points, zero-filled memory, raw padding and overlapping mappings.
 - Disassemble core WebAssembly function bodies, including private and imported functions in the catalog, custom function names, local declarations, instruction operands, nested control depth and direct function references. Select instruction bytes or navigate between functions.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards. Hex patterns support whole-byte and nibble wildcards. Find all matches with exact counts, paginated results and byte previews.
@@ -46,6 +47,17 @@ Open **Structure → Symbols** for either loaded file. Choose all entries, impor
 - [WebAssembly](https://webassembly.github.io/spec/core/binary/modules.html) supports core import and export vectors for functions, tables, memories, globals and tags. Defined function exports can navigate to their encoded code bodies.
 
 The worker scans at most 131,072 symbol entries, in pages of 64 matches. Displayed names are bounded to 256-byte previews. ELF and WebAssembly search the first 4,096 sections. PE RVA mapping uses the first 512 sections. Tables are read on demand and refreshed after edits.
+
+## Executable address mapping
+
+Open **Structure → Addresses** for either file. Resolve an unsigned address or file offset using decimal or `0x` hexadecimal notation. **Resolve entry point** looks up the encoded entry address. **Use selected offset** resolves the first selected byte in the inspected file. Select a result to jump to a byte or highlight the remaining contiguous file-backed span. The mapped range list also exposes each encoded header record and its available raw bytes.
+
+- [ELF](https://gabi.xinuos.com/elf/08-pheader.html) uses the declared `PT_LOAD` program headers of executables and shared objects (ELF32 and ELF64, either byte order, including extended program counts). The map shows link-time virtual addresses and segment permissions. Relocatable ELF objects use section-relative values and have no loadable address map.
+- [PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) maps the declared image headers and sections for PE32 and PE32+, including RVA zero in the headers. A preferred virtual address is the encoded image base plus its RVA. A section with zero virtual size uses its raw size for the range.
+
+All overlapping matches are displayed. A file-backed match highlights actual bytes. Virtual bytes after the initialized data are labeled zero-filled, while truncated or invalid declared file ranges report missing bytes. PE raw bytes beyond the declared virtual size are identified as raw alignment padding with their corresponding address candidate. Other unmapped offsets, such as an overlay outside the image ranges, yield no match.
+
+The Blood engine uses checked unsigned 64-bit arithmetic and hexadecimal strings to preserve exact address values across the WebAssembly boundary. Mapping is bounded to the first 512 ELF program headers or PE sections, plus PE image headers. It describes the on-disk declarations and does not simulate loading, relocation, ASLR or page-level protection. File edits and file replacement refresh the map.
 
 ## WebAssembly code
 
@@ -95,12 +107,14 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/search.blood` — linear exact and masked scans, match paging and bounded batch byte replacement.
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
+- `engine/addresses.blood` — checked ELF and PE image ranges and bidirectional address resolution.
 - `engine/wasm_functions.blood`, `engine/wasm_code.blood`, `engine/wasm_opcodes.blood` — bounded function catalog, instruction decoding and opcode assignments.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
 - `web/app.js` — browser interactions, virtual rendering and presentation.
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `web/symbols.js` — symbol filtering, pagination and navigation.
+- `web/addresses.js` — address lookups, image ranges and byte navigation.
 - `web/wasm-code.js` — function catalog, instruction pages and direct function navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
 - `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.

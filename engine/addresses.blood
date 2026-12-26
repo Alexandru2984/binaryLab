@@ -1,0 +1,294 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct ImageRegion {
+    pub name: str
+    pub permissions: str
+    pub va: str
+    pub rva: str
+    pub virtual_size: str
+    pub raw_offset: str
+    pub raw_size: str
+    pub file_offset: u64
+    pub file_length: u64
+    pub record_offset: u64
+    pub record_length: u64
+}
+
+@derive(std.Json)
+pub struct AddressMatch {
+    pub name: str
+    pub status: str
+    pub va: str
+    pub rva: str
+    pub raw_offset: str
+    pub file_offset: u64
+    pub file_length: u64
+}
+
+@derive(std.Json)
+pub struct AddressReport {
+    pub format: str
+    pub supported: bool
+    pub address_bits: u32
+    pub image_base: str
+    pub entry_va: str
+    pub entry_rva: str
+    pub regions: Vec<ImageRegion>
+    pub matches: Vec<AddressMatch>
+    pub warnings: Vec<str>
+}
+
+priv struct AddressScan {
+    pub report: AddressReport
+    pub mode: u32
+    pub value: u64
+    pub limit: u64
+    pub width: u64
+}
+
+priv struct ImageRange {
+    pub name: str
+    pub permissions: str
+    pub va: u64
+    pub rva: u64
+    pub memory_size: u64
+    pub raw_offset: u64
+    pub raw_size: u64
+    pub raw_valid: bool
+    pub record: FileSpan
+}
+
+priv fn address_warning(mut scan: AddressScan, message: str) {
+    for i in 0..scan.report.warnings.len() {
+        if scan.report.warnings[i] == message { return }
+    }
+    if scan.report.warnings.len() < 32 { scan.report.warnings.push(message.clone()) }
+}
+
+// Check the inclusive last byte without overflowing an exclusive end address.
+priv fn address_fits(start: u64, length: u64, limit: u64) -> bool {
+    start <= limit && (length == 0 || length - 1 <= limit - start)
+}
+
+priv fn address_permissions(read: bool, write: bool, execute: bool) -> str {
+    let r = if read { "R" } else { "-" }
+    let w = if write { "W" } else { "-" }
+    let x = if execute { "X" } else { "-" }
+    "${r}${w}${x}"
+}
+
+priv fn address_match(mut scan: AddressScan, range: ImageRange, available: u64, delta: u64) {
+    let backed = delta < available
+    let padding = delta >= range.memory_size
+    let status = if backed {
+        if padding { "padding" } else { "file" }
+    } else if delta < range.raw_size { "missing" } else { "zero" }
+    let length: u64 = 0
+    if backed {
+        length = available - delta
+        if !padding { length = std.num.min(length, range.memory_size - delta) }
+    }
+    scan.report.matches.push(AddressMatch {
+        name: range.name.clone(), status: status,
+        va: hex_value(range.va + delta, scan.width),
+        rva: if scan.report.format == "PE" { hex_value(range.rva + delta, 8) } else { "" },
+        raw_offset: if delta < range.raw_size && range.raw_valid { hex_value(range.raw_offset + delta, 16) } else { "" },
+        file_offset: if backed { range.raw_offset + delta } else { 0u64 },
+        file_length: length
+    })
+}
+
+priv fn address_region(mut scan: AddressScan, data: [u8], range: ImageRange) {
+    let span = std.num.max(range.memory_size, range.raw_size)
+    if span == 0 { return }
+    if !address_fits(range.va, span, scan.limit) {
+        address_warning(mut scan, "A declared virtual range exceeds the address space.")
+        return
+    }
+    if !address_fits(range.raw_offset, range.raw_size, std.u64.MAX) {
+        address_warning(mut scan, "A declared file range overflows its offset.")
+        return
+    }
+    let available: u64 = 0
+    if range.raw_valid && range.raw_offset <= data.len() {
+        available = std.num.min(range.raw_size, data.len() - range.raw_offset)
+    }
+    if available < range.raw_size { address_warning(mut scan, "A declared file-backed range contains missing or truncated bytes.") }
+    scan.report.regions.push(ImageRegion {
+        name: range.name.clone(), permissions: range.permissions.clone(),
+        va: hex_value(range.va, scan.width),
+        rva: if scan.report.format == "PE" { hex_value(range.rva, 8) } else { "" },
+        virtual_size: hex_value(range.memory_size, 16), raw_offset: hex_value(range.raw_offset, 16),
+        raw_size: hex_value(range.raw_size, 16),
+        file_offset: if available > 0 { range.raw_offset } else { 0u64 }, file_length: available,
+        record_offset: range.record.offset, record_length: range.record.length
+    })
+    let delta: u64 = 0
+    match scan.mode {
+        1 => {
+            if scan.value < range.va || scan.value - range.va >= span { return }
+            delta = scan.value - range.va
+        }
+        2 => {
+            if scan.report.format != "PE" || scan.value < range.rva || scan.value - range.rva >= span { return }
+            delta = scan.value - range.rva
+        }
+        3 => {
+            if scan.value < range.raw_offset || scan.value - range.raw_offset >= available { return }
+            delta = scan.value - range.raw_offset
+        }
+        _ => return
+    }
+    address_match(mut scan, range, available, delta)
+}
+
+priv fn elf_address_map(mut scan: AddressScan, data: [u8]) {
+    scan.report.format = "ELF"
+    if data.len() < 16 || (data[4] != 1 && data[4] != 2) || (data[5] != 1 && data[5] != 2) {
+        address_warning(mut scan, "Invalid ELF class or byte order.")
+        return
+    }
+    let wide = data[4] == 2
+    let little = data[5] == 1
+    let header = if wide { 64u64 } else { 52u64 }
+    if data.len() < header { address_warning(mut scan, "Truncated ELF header."); return }
+    let word = if wide { 8u64 } else { 4u64 }
+    scan.width = word * 2
+    scan.limit = if wide { std.u64.MAX } else { 4294967295u64 }
+    scan.report.address_bits = (word * 8).to_u32()
+    let kind = number(data, 16, 2, little)
+    if kind != 2 && kind != 3 {
+        address_warning(mut scan, "Virtual address mapping requires an ELF executable or shared object.")
+        return
+    }
+    scan.report.supported = true
+    let entry = number(data, 24, word, little)
+    if entry != 0 { scan.report.entry_va = hex_value(entry, scan.width) }
+    let phoff = number(data, 24 + word, word, little)
+    let tail = 24 + 3 * word
+    let stride = number(data, tail + 6, 2, little)
+    let count = number(data, tail + 8, 2, little)
+    if count == 65535 {
+        let shoff = number(data, 24 + 2 * word, word, little)
+        let shstride = number(data, tail + 10, 2, little)
+        let shminimum = if wide { 64u64 } else { 40u64 }
+        if shoff == 0 || shstride < shminimum || !contains_range(data, shoff, shminimum) {
+            address_warning(mut scan, "Extended ELF program header count has no valid section zero.")
+            return
+        }
+        count = number(data, shoff + 12 + 4 * word, 4, little)
+    }
+    if count == 0 { address_warning(mut scan, "ELF image has no program headers."); return }
+    if phoff < header || phoff > data.len() || stride < (if wide { 56u64 } else { 32u64 }) {
+        address_warning(mut scan, "Invalid ELF program header table.")
+        return
+    }
+    let available = (data.len() - phoff) / stride
+    if count > available { address_warning(mut scan, "ELF program header table is truncated.") }
+    if count > 512 { address_warning(mut scan, "Mapping is limited to the first 512 ELF program headers.") }
+    for i in 0..std.num.min(std.num.min(count, available), 512u64) {
+        let p = phoff + i * stride
+        if number(data, p, 4, little) != 1 { continue }
+        let file_at = p + if wide { 8u64 } else { 4u64 }
+        let filesz = number(data, file_at + word * 3, word, little)
+        let memsz = number(data, file_at + word * 4, word, little)
+        if filesz > memsz { address_warning(mut scan, "An ELF PT_LOAD segment has file size greater than memory size."); continue }
+        let flags = number(data, p + if wide { 4u64 } else { 24u64 }, 4, little)
+        address_region(mut scan, data, ImageRange {
+            name: "LOAD #${i}", permissions: address_permissions(flags & 4 != 0, flags & 2 != 0, flags & 1 != 0),
+            va: number(data, file_at + word, word, little), rva: 0,
+            memory_size: memsz, raw_offset: number(data, file_at, word, little), raw_size: filesz, raw_valid: true,
+            record: FileSpan { offset: p, length: stride }
+        })
+    }
+    if scan.report.regions.len() == 0 { address_warning(mut scan, "No usable ELF PT_LOAD ranges were found.") }
+}
+
+priv fn pe_address_region(mut scan: AddressScan, data: [u8], mut range: ImageRange, base: u64, image_size: u64) {
+    let span = std.num.max(range.memory_size, range.raw_size)
+    if !address_fits(range.rva, span, 4294967295) || range.rva > scan.limit - base {
+        address_warning(mut scan, "A PE range exceeds the RVA or preferred address space.")
+        return
+    }
+    if image_size != 0 && (range.rva > image_size || span > image_size - range.rva) {
+        address_warning(mut scan, "A PE range extends beyond the declared image size.")
+    }
+    range.va = base + range.rva
+    address_region(mut scan, data, range)
+}
+
+priv fn pe_address_map(mut scan: AddressScan, data: [u8]) {
+    scan.report.format = "PE"
+    let parser = SymbolScan {
+        page: SymbolPage { format: "PE", entries: [], warnings: [], next: NOT_FOUND },
+        from: 0, seen: 0, category: 0, query: ""
+    }
+    let parsed = pe_symbol_layout(mut parser, data)
+    scan.report.warnings = parser.page.warnings
+    let layout = match parsed { .Some(value) => value, .None => return }
+    let p = number(data, 60, 4, true)
+    let opt = p + 24
+    let wide = layout.width == 8
+    scan.width = layout.width * 2
+    scan.limit = if wide { std.u64.MAX } else { 4294967295u64 }
+    scan.report.address_bits = (layout.width * 8).to_u32()
+    scan.report.supported = true
+    let base = number(data, opt + if wide { 24u64 } else { 28u64 }, layout.width, true)
+    let image_size = number(data, opt + 56, 4, true)
+    scan.report.image_base = hex_value(base, scan.width)
+    let entry = number(data, opt + 16, 4, true)
+    if entry != 0 {
+        scan.report.entry_rva = hex_value(entry, 8)
+        if entry <= scan.limit - base { scan.report.entry_va = hex_value(base + entry, scan.width) }
+        else { address_warning(mut scan, "The PE entry point exceeds the preferred address space.") }
+    }
+    pe_address_region(mut scan, data, mut ImageRange {
+        name: "Image headers", permissions: "", va: 0, rva: 0,
+        memory_size: layout.headers_size, raw_offset: 0, raw_size: layout.headers_size, raw_valid: true,
+        record: FileSpan { offset: opt + 60, length: 4 }
+    }, base, image_size)
+    for i in 0..layout.section_count {
+        let s = layout.sections + i * 40
+        let name = printable_name(data, s, 8)
+        if name == "" { name = "Section #${i}" }
+        let raw_size = number(data, s + 16, 4, true)
+        let raw_offset = number(data, s + 20, 4, true)
+        let memory_size = number(data, s + 8, 4, true)
+        if memory_size == 0 { memory_size = raw_size }
+        let flags = number(data, s + 36, 4, true)
+        pe_address_region(mut scan, data, mut ImageRange {
+            name: name, permissions: address_permissions(flags & 0x40000000 != 0, flags & 0x80000000 != 0, flags & 0x20000000 != 0),
+            va: 0, rva: number(data, s + 12, 4, true), memory_size: memory_size,
+            raw_offset: raw_offset, raw_size: raw_size, raw_valid: raw_offset != 0 || raw_size == 0,
+            record: FileSpan { offset: s, length: 40 }
+        }, base, image_size)
+    }
+    if scan.report.regions.len() == 0 { address_warning(mut scan, "No usable PE image ranges were found.") }
+}
+
+pub fn inspect_addresses(data: [u8], mode: u32, value: u64) -> AddressReport {
+    let scan = AddressScan {
+        report: AddressReport { format: "Raw", supported: false, address_bits: 0, image_base: "", entry_va: "", entry_rva: "", regions: [], matches: [], warnings: [] },
+        mode: mode, value: value, limit: std.u64.MAX, width: 16
+    }
+    if data.len() > MAX_FILE_BYTES || mode > 3 {
+        address_warning(mut scan, "Invalid address map settings.")
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x7fELF") {
+        elf_address_map(mut scan, data)
+    } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
+        pe_address_map(mut scan, data)
+    } else {
+        address_warning(mut scan, "Address mapping is available for ELF and PE images.")
+    }
+    scan.report
+}
+
+@export("bl_addresses") pub fn export_addresses(data: [u8], mode: u32, value: u64, mut out: [u8]) -> u32 {
+    let report = inspect_addresses(data, mode, value)
+    let encoded = std.json.encode(report)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

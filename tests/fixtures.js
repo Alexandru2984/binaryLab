@@ -277,3 +277,88 @@ export function wasmCodeFixture() {
         Buffer.of(0), wasmNumber(custom.length), custom
     ]);
 }
+
+export function elfAddressFixture(wide = true, little = true, extended = false) {
+    const bytes = Buffer.alloc(1024);
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const word = wide ? 8 : 4;
+    const header = wide ? 64 : 52;
+    const stride = wide ? 56 : 32;
+    const base = wide ? 0xf000000012340000n : 0x8048000n;
+    const write = (offset, value, width) => {
+        if (width === 8) v.setBigUint64(offset, BigInt(value), little);
+        else if (width === 4) v.setUint32(offset, Number(value), little);
+        else v.setUint16(offset, Number(value), little);
+    };
+    bytes.set([0x7f, 69, 76, 70, wide ? 2 : 1, little ? 1 : 2, 1]);
+    write(16, 2, 2);
+    write(18, wide ? 62 : 3, 2);
+    write(24, base + 0x120n, word);
+    write(24 + word, header, word);
+    const tail = 24 + 3 * word;
+    write(tail + 4, header, 2);
+    write(tail + 6, stride, 2);
+    write(tail + 8, extended ? 65535 : 4, 2);
+    if (extended) {
+        write(24 + 2 * word, 0x380, word);
+        write(tail + 10, wide ? 64 : 40, 2);
+        write(tail + 12, 1, 2);
+        write(0x380 + 12 + 4 * word, 4, 4);
+    }
+    const items = [
+        [1, 5, 0, base, 0x180, 0x180],
+        [1, 6, 0x200, base + 0x1000n, 0x40, 0x80],
+        [4, 4, 0x300, base + 0x3000n, 0x20, 0x20],
+        [1, 4, 0x220, base + 0x2000n, 0x10, 0x20]
+    ];
+    for (const [i, [type, flags, offset, va, filesz, memsz]] of items.entries()) {
+        const p = header + i * stride;
+        const fileAt = p + (wide ? 8 : 4);
+        write(p, type, 4);
+        write(p + (wide ? 4 : 24), flags, 4);
+        write(fileAt, offset, word);
+        write(fileAt + word, va, word);
+        write(fileAt + 3 * word, filesz, word);
+        write(fileAt + 4 * word, memsz, word);
+    }
+    return { bytes, base, header, stride };
+}
+
+export function peAddressFixture(wide = true) {
+    const bytes = Buffer.alloc(0x500);
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const base = wide ? 0x8000000000400000n : 0x400000n;
+    const opt = 88;
+    const optsize = wide ? 240 : 224;
+    const table = opt + optsize;
+    bytes.set([77, 90]);
+    v.setUint32(60, 64, true);
+    bytes.set([80, 69, 0, 0], 64);
+    v.setUint16(68, wide ? 0x8664 : 0x14c, true);
+    v.setUint16(70, 3, true);
+    v.setUint16(84, optsize, true);
+    v.setUint16(opt, wide ? 0x20b : 0x10b, true);
+    v.setUint32(opt + 16, 0x1010, true);
+    if (wide) v.setBigUint64(opt + 24, base, true);
+    else v.setUint32(opt + 28, Number(base), true);
+    v.setUint32(opt + 32, 0x1000, true);
+    v.setUint32(opt + 36, 0x100, true);
+    v.setUint32(opt + 56, 0x4000, true);
+    v.setUint32(opt + 60, 0x200, true);
+    v.setUint32(opt + (wide ? 108 : 92), 16, true);
+    const sections = [
+        ['.text', 0x90, 0x1000, 0x100, 0x200, 0x60000020],
+        ['.data', 0x180, 0x2000, 0x100, 0x300, 0xc0000040],
+        ['.bss', 0x80, 0x3000, 0, 0, 0xc0000080]
+    ];
+    for (const [i, [name, virtualSize, rva, rawSize, rawOffset, flags]] of sections.entries()) {
+        const at = table + i * 40;
+        bytes.write(name, at, 'ascii');
+        v.setUint32(at + 8, virtualSize, true);
+        v.setUint32(at + 12, rva, true);
+        v.setUint32(at + 16, rawSize, true);
+        v.setUint32(at + 20, rawOffset, true);
+        v.setUint32(at + 36, flags, true);
+    }
+    return { bytes, base, table };
+}

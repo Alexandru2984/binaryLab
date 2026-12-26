@@ -152,6 +152,22 @@ export class BinaryEngine {
         }
     }
 
+    addressMap(buffer, { mode = 'none', value = 0n } = {}) {
+        const modes = { none: 0, va: 1, rva: 2, offset: 3 };
+        if (!Object.hasOwn(modes, mode) || typeof value !== 'bigint' || value < 0n || value > 0xffffffffffffffffn) {
+            throw new Error('Invalid address map settings.');
+        }
+        const output = this.allocate(1024 * 1024);
+        try {
+            const size = this.exports.bl_addresses(buffer.ptr, buffer.length, modes[mode], value,
+                output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The address report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+        }
+    }
+
     wasmFunctions(buffer, { from = 0, query = '' } = {}) {
         if (!Number.isInteger(from) || from < 0 || from > 131072 || typeof query !== 'string') {
             throw new Error('Invalid function scan settings.');

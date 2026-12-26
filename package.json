@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "bash scripts/build.sh",
-    "test": "node --test tests/engine.test.js tests/bps.test.js tests/symbols.test.js tests/alignment.test.js tests/search.test.js tests/wasm-code.test.js",
+    "test": "node --test tests/engine.test.js tests/bps.test.js tests/symbols.test.js tests/alignment.test.js tests/search.test.js tests/wasm-code.test.js tests/addresses.test.js",
     "test:browser": "node --test tests/browser.test.js"
   },
   "devDependencies": {

@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, BPS patches and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -596,6 +596,65 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     await page.locator('.wasm-function').getByText('named_run', { exact: true }).click();
     await page.locator('.wasm-mnemonic').getByText('block', { exact: true }).click();
     await page.waitForFunction(() => document.getElementById('selection-label').textContent.startsWith('B ·'));
+    const elfImage = elfAddressFixture();
+    await page.locator('#file').setInputFiles({ name: 'image.elf', mimeType: 'application/octet-stream', buffer: elfImage.bytes });
+    await page.locator('#file-name').getByText('image.elf', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Addresses', exact: true }).click();
+    await page.locator('#address-status').getByText('Select a range or enter an address.').waitFor();
+    await page.locator('#address-range-summary').getByText('3 mapped ranges').waitFor();
+    assert.equal(await page.locator('#address-kind option[value="rva"]').isDisabled(), true);
+    await page.locator('#address-entry').click();
+    await page.locator('#address-results').getByText('File-backed', { exact: true }).waitFor();
+    await page.locator('#address-results').getByText('0xF000000012340120', { exact: true }).waitFor();
+    await page.locator('#address-results').getByRole('button', { name: 'Jump to byte', exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent === 'A · 0x00000120');
+    await page.locator('#address-selection').click();
+    await page.locator('#address-status').getByText('1 matching range', { exact: true }).waitFor();
+    assert.equal(await page.locator('#address-kind').inputValue(), 'offset');
+    assert.equal(await page.locator('#address-value').inputValue(), '0x00000120');
+
+    async function resolveAddress(mode, value, message) {
+        await page.locator('#address-kind').selectOption(mode);
+        await page.locator('#address-value').fill(value);
+        await page.locator('#address-resolve').click();
+        await page.locator('#address-status').getByText(message, { exact: true }).waitFor();
+    }
+    await resolveAddress('offset', '0x225', '2 matching ranges');
+    assert.equal(await page.locator('.address-match').count(), 2);
+    await resolveAddress('va', '0xF000000012341040', '1 matching range');
+    await page.locator('#address-results').getByText('Zero-filled memory', { exact: true }).waitFor();
+    assert.equal(await page.locator('#address-results').getByRole('button').count(), 0);
+    await resolveAddress('va', '18446744073709551616', 'The address exceeds 64 bits.');
+    const load = page.locator('.address-region').filter({ has: page.getByText('LOAD #1', { exact: true }) });
+    await load.getByRole('button', { name: 'Header record', exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00000078'));
+    await page.locator('#jump').fill('0');
+    await page.locator('#jump-form').getByRole('button').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent === 'A · 0x00000000');
+    await page.locator('#edit-mode').selectOption('overwrite');
+    await page.locator('#patch').fill('00');
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await page.locator('#address-status').getByText('No virtual address map available.').waitFor();
+    assert.equal(await page.locator('#address-resolve').isDisabled(), true);
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.locator('#address-status').getByText('Select a range or enter an address.').waitFor();
+
+    const peImage = peAddressFixture();
+    await page.locator('#comparison-file').setInputFiles({ name: 'image.exe', mimeType: 'application/octet-stream', buffer: peImage.bytes });
+    await page.locator('#comparison-name').getByText('image.exe', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await page.locator('#address-image').getByText('0x8000000000400000', { exact: true }).waitFor();
+    await resolveAddress('rva', '0x1010', '1 matching range');
+    await page.locator('#address-results').getByText('0x8000000000401010', { exact: true }).waitFor();
+    await page.locator('#address-results').getByRole('button', { name: 'Jump to byte', exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent === 'B · 0x00000210');
+    await resolveAddress('rva', '0x1090', '1 matching range');
+    await page.locator('#address-results').getByText('Raw alignment padding', { exact: true }).waitFor();
+    await resolveAddress('offset', '0x410', 'No mapped range contains this value.');
+    await resolveAddress('rva', '0x2100', '1 matching range');
+    await page.locator('#address-results').getByText('Zero-filled memory', { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);

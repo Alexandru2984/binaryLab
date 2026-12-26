@@ -236,3 +236,22 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .wasm-instruction-record .wasm-operands { color: var(--text); font-size: 11px; }
 .wasm-call { margin-bottom: 5px; font: 11px var(--mono); }
 .symbol-target + .symbol-code { margin-left: 4px; margin-top: 4px; }
+
+.structure-switch { flex-wrap: wrap; }
+.structure-switch button { min-width: fit-content; }
+#address-status.error { color: var(--danger); }
+#address-image { margin-bottom: 12px; }
+.address-field { display: grid; grid-template-columns: minmax(65px, 1fr) minmax(0, 2fr); gap: 8px; align-items: baseline; margin: 5px 0; font-size: 11px; }
+.address-field > span { color: var(--muted); }
+.address-field > strong { font: 11px/1.5 var(--mono); overflow-wrap: anywhere; text-align: right; }
+.address-actions { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0; }
+.address-match { border: 1px solid var(--line); background: var(--raised); padding: 10px; border-radius: 6px; margin-bottom: 9px; }
+.address-match > .field-line { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; margin-bottom: 7px; }
+.address-status-tag { font: 11px/1.4 var(--mono); color: var(--muted); text-align: right; }
+.address-status-tag.file { color: var(--accent); }
+.address-status-tag.missing { color: var(--danger); }
+.address-match .small-note { margin: 7px 0 0; }
+.address-ranges { margin-top: 15px; }
+.address-ranges > summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
+.address-region { border-bottom: 1px solid var(--line); }
+.address-region .address-region-record { border-bottom: 0; padding-bottom: 2px; }
