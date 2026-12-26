@@ -1,12 +1,13 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms and symbol table decoding execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
 - Open any file up to 64 MiB, navigate offsets in hexadecimal or decimal, select ranges, and copy bytes as hexadecimal.
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
+- Disassemble core WebAssembly function bodies, including private and imported functions in the catalog, custom function names, local declarations, instruction operands, nested control depth and direct function references. Select instruction bytes or navigate between functions.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards. Hex patterns support whole-byte and nibble wildcards. Find all matches with exact counts, paginated results and byte previews.
 - Preview and apply non-overlapping replacements or deletions in file A. A replacement batch is committed as one undoable edit, including variable-length replacements.
@@ -46,6 +47,16 @@ Open **Structure → Symbols** for either loaded file. Choose all entries, impor
 
 The worker scans at most 131,072 symbol entries, in pages of 64 matches. Displayed names are bounded to 256-byte previews. ELF and WebAssembly search the first 4,096 sections. PE RVA mapping uses the first 512 sections. Tables are read on demand and refreshed after edits.
 
+## WebAssembly code
+
+Open **Structure → WASM code** for either file, or select **Open function** on a WebAssembly function entry in Symbols. The catalog displays function indices, type indices, import declarations and file-backed code bodies. Export names and the function-name subsection of the optional custom name section label functions. Filter by a case-sensitive substring of the displayed name or index.
+
+Open a defined function to inspect its local declarations and instruction stream. Select an instruction to highlight its encoded bytes, or open a referenced function from a direct call, tail call or `ref.func` instruction. Imported functions display their import record. Instruction addresses are absolute file offsets. Memory alignment operands are shown as exponents, and floating-point constants retain their exact encoded bits.
+
+The Blood decoder reads the [WebAssembly binary instruction format](https://webassembly.github.io/spec/core/binary/instructions.html), including scalar and control instructions, references and GC, bulk memory, SIMD and relaxed SIMD, atomics, memory64 and multi-memory operands, and exception instructions. Opcode assignments were cross-checked against the [WABT opcode table](https://github.com/WebAssembly/wabt/blob/main/include/wabt/opcode.def). Decoding is structural and never executes the uploaded module or validates its operand stack or type system. Unsupported opcodes, malformed immediates and truncated bodies end the listing with an offset-specific warning.
+
+The catalog is bounded to 131,072 functions and the first 4,096 sections, with 64 results per page. Code pages contain up to 128 instructions, retaining the control nesting depth between pages. Local and instruction operand vectors are bounded to 65,536 entries, with previews of up to 128 local groups and 16 vector operands. File changes invalidate instruction sessions and refresh the catalog.
+
 ## Binary patches
 
 Open both files and select the Compare panel. Choose **A → B** or **B → A** and use **Download BPS patch** to generate a patch from the current source bytes to the current target bytes.
@@ -84,11 +95,13 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/search.blood` — linear exact and masked scans, match paging and bounded batch byte replacement.
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
+- `engine/wasm_functions.blood`, `engine/wasm_code.blood`, `engine/wasm_opcodes.blood` — bounded function catalog, instruction decoding and opcode assignments.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
 - `web/app.js` — browser interactions, virtual rendering and presentation.
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `web/symbols.js` — symbol filtering, pagination and navigation.
+- `web/wasm-code.js` — function catalog, instruction pages and direct function navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
 - `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.
 - `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.

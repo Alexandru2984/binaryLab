@@ -14,6 +14,8 @@ let alignmentCache = null;
 let alignmentSerial = 0;
 let replacementPlan = null;
 let replacementSerial = 0;
+let codeSession = null;
+let codeSerial = 0;
 
 const historyLimit = 8 * 1024 * 1024;
 
@@ -36,9 +38,10 @@ function patchSize(patch) {
         : patch.before.length + patch.after.length;
 }
 
-function invalidateComparisonsAndPlans() {
+function invalidateDerivedState() {
     alignmentCache = null;
     replacementPlan = null;
+    codeSession = null;
 }
 
 function rememberPatch(patch) {
@@ -54,7 +57,7 @@ function rememberPatch(patch) {
 
 function apply(engine, offset, removed, bytes) {
     primary.buffer = engine.replace(primary.buffer, offset, removed, bytes);
-    invalidateComparisonsAndPlans();
+    invalidateDerivedState();
 }
 
 function editPrimary(engine, offset, removed, bytes) {
@@ -92,7 +95,7 @@ function applyBatch(engine, patch, reverse) {
     primary.buffer = candidate;
     report = structure;
     differences = count;
-    invalidateComparisonsAndPlans();
+    invalidateDerivedState();
     engine.free(previous);
 }
 
@@ -159,6 +162,19 @@ function alignedHunk({ id, index }) {
     return hunk;
 }
 
+function codePage(engine, id, index) {
+    if (!codeSession || id !== codeSession.id || !Number.isInteger(index) ||
+        index < 0 || index >= codeSession.tokens.length) {
+        throw new Error('The instruction session has expired. Reopen the function.');
+    }
+    const { entry, func, tokens } = codeSession;
+    const page = engine.wasmDisassemble(entry.buffer, func, tokens[index]);
+    if (page.next !== NOT_FOUND && tokens.length === index + 1) {
+        tokens.push({ from: page.next, depth: page.depth });
+    }
+    return { id, func, index, page };
+}
+
 async function handle(engine, action, params) {
     const { offset, length, file, side } = params;
     switch (action) {
@@ -188,7 +204,7 @@ async function handle(engine, action, params) {
                 engine.free(comparison?.buffer);
                 comparison = entry;
             }
-            invalidateComparisonsAndPlans();
+            invalidateDerivedState();
             differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
             return metadata();
         }
@@ -196,7 +212,7 @@ async function handle(engine, action, params) {
             engine.free(comparison?.buffer);
             comparison = null;
             differences = null;
-            invalidateComparisonsAndPlans();
+            invalidateDerivedState();
             return metadata();
         case 'viewport': {
             const read = entry => {
@@ -218,13 +234,30 @@ async function handle(engine, action, params) {
         }
         case 'profile':
         case 'strings':
-        case 'symbols': {
+        case 'symbols':
+        case 'wasmFunctions': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) throw new Error('Open the file before analyzing it.');
             if (action === 'profile') return engine.profile(entry.buffer);
             if (action === 'symbols') return engine.symbols(entry.buffer, params);
+            if (action === 'wasmFunctions') return engine.wasmFunctions(entry.buffer, params);
             return engine.strings(entry.buffer, params);
         }
+        case 'openWasmFunction': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry || !Number.isInteger(params.index) || params.index < 0 || params.index >= 131072) {
+                throw new Error('Invalid WebAssembly function.');
+            }
+            const result = engine.wasmFunctions(entry.buffer, { from: params.index });
+            const func = result.functions[0];
+            if (!func || func.index !== params.index) throw new Error('The function is outside the available catalog.');
+            const id = ++codeSerial;
+            codeSession = { id, entry, func, tokens: [{ from: 0, depth: 0 }] };
+            if (func.imported) return { id, func, index: 0, page: null };
+            return codePage(engine, id, 0);
+        }
+        case 'wasmCodePage':
+            return codePage(engine, params.id, params.index);
         case 'find': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) return NOT_FOUND;
@@ -275,7 +308,7 @@ async function handle(engine, action, params) {
             engine.free(comparison?.buffer);
             comparison = { name, buffer, report: structure };
             differences = count;
-            invalidateComparisonsAndPlans();
+            invalidateDerivedState();
             return metadata();
         }
         case 'alignment': {

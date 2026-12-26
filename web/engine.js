@@ -152,6 +152,47 @@ export class BinaryEngine {
         }
     }
 
+    wasmFunctions(buffer, { from = 0, query = '' } = {}) {
+        if (!Number.isInteger(from) || from < 0 || from > 131072 || typeof query !== 'string') {
+            throw new Error('Invalid function scan settings.');
+        }
+        const bytes = new TextEncoder().encode(query);
+        if (bytes.length > 512) throw new Error('Function filters are limited to 512 UTF-8 bytes.');
+        const filter = this.upload(bytes);
+        let output;
+        try {
+            output = this.allocate(512 * 1024);
+            const size = this.exports.bl_wasm_functions(buffer.ptr, buffer.length, from,
+                filter.ptr, filter.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The function report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(filter);
+        }
+    }
+
+    wasmDisassemble(buffer, func, { from = 0, depth = 0 } = {}) {
+        const { body_offset: offset, body_length: length } = func;
+        if (func.imported || !Number.isInteger(offset) || !Number.isInteger(length) ||
+            offset < 0 || length < 0 || offset + length > buffer.length ||
+            !Number.isInteger(from) || from < 0 || from > length ||
+            !Number.isInteger(depth) || depth < 0 || depth > from) {
+            throw new Error('Invalid WebAssembly function or instruction page.');
+        }
+        const output = this.allocate(512 * 1024);
+        try {
+            const size = this.exports.bl_wasm_disasm(buffer.ptr + offset, length, from, depth,
+                output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The instruction report exceeded its limit.');
+            const page = JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+            for (const entry of [...page.instructions, ...page.locals]) entry.offset += offset;
+            return page;
+        } finally {
+            this.free(output);
+        }
+    }
+
     uint(buffer, offset, width, little) {
         if (offset < 0 || offset + width > buffer.length) return null;
         return BigInt.asUintN(64, this.exports.bl_uint(buffer.ptr, buffer.length, offset, width, +little));

@@ -66,7 +66,7 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -78,6 +78,22 @@
               <div id="symbols-warnings"></div>
               <div id="symbols-results"></div>
               <div class="strings-pages"><button id="symbols-previous" class="button compact" disabled>‹ Previous</button><span id="symbols-page"></span><button id="symbols-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-code" hidden>
+              <div id="wasm-catalog">
+                <form id="wasm-function-form" class="strings-form">
+                  <label for="wasm-function-query">Contains</label><input id="wasm-function-query" maxlength="128" placeholder="Function name or index" spellcheck="false">
+                  <button class="button compact primary" id="wasm-function-filter" type="submit">Filter functions</button>
+                </form>
+              </div>
+              <div id="wasm-detail" hidden>
+                <button id="wasm-back" class="button compact" type="button">‹ Functions</button>
+                <div id="wasm-function-heading"></div>
+              </div>
+              <p id="wasm-code-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="wasm-code-warnings"></div>
+              <div id="wasm-code-results"></div>
+              <div class="strings-pages"><button id="wasm-previous" class="button compact" disabled>‹ Previous</button><span id="wasm-page"></span><button id="wasm-next" class="button compact" disabled>Next ›</button></div>
             </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>

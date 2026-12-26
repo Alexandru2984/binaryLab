@@ -16,6 +16,7 @@ pub struct SymbolEntry {
     pub record_length: u64
     pub target_offset: u64
     pub target_length: u64
+    pub function_index: u32
 }
 
 @derive(std.Json)

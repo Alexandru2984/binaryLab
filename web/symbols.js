@@ -2,7 +2,7 @@ import { NOT_FOUND } from './engine.js';
 
 const categories = ['', 'Import', 'Export', 'Symbol'];
 
-export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel }) {
+export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel, codeView }) {
     const $ = id => document.getElementById(id);
     const form = $('symbols-form');
     const status = $('symbols-status');
@@ -49,6 +49,15 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
                 target.onclick = () => selectRange(side, entry.target_offset, entry.target_length).catch(reportError);
                 row.append(target);
             }
+            if (page.format === 'WASM' && entry.function_index !== NOT_FOUND) {
+                const code = element('button', 'button compact symbol-code', 'Open function ' + entry.function_index);
+                code.type = 'button';
+                code.onclick = () => {
+                    setMode('code');
+                    codeView.openFunction(entry.function_index);
+                };
+                row.append(code);
+            }
             nodes.push(row);
         }
         if (!nodes.length) {
@@ -91,6 +100,7 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
     }
 
     function reset() {
+        codeView.reset();
         generation++;
         pages = [0];
         next = NOT_FOUND;
@@ -106,24 +116,29 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         active = value;
         generation++;
         loading = false;
+        codeView.setActive(active && mode === 'code');
         if (active) refresh();
     }
 
+    function setMode(value) {
+        if (value === mode) return;
+        mode = value;
+        for (const choice of document.querySelectorAll('[data-structure-view]')) {
+            const selected = choice.dataset.structureView === mode;
+            choice.classList.toggle('active', selected);
+            choice.setAttribute('aria-pressed', String(selected));
+        }
+        $('structure-report').hidden = mode !== 'headers';
+        $('structure-symbols').hidden = mode !== 'symbols';
+        $('structure-code').hidden = mode !== 'code';
+        generation++;
+        loading = false;
+        codeView.setActive(active && mode === 'code');
+        refresh();
+    }
+
     document.querySelectorAll('[data-structure-view]').forEach(button => {
-        button.onclick = () => {
-            if (button.dataset.structureView === mode) return;
-            mode = button.dataset.structureView;
-            for (const choice of document.querySelectorAll('[data-structure-view]')) {
-                const selected = choice.dataset.structureView === mode;
-                choice.classList.toggle('active', selected);
-                choice.setAttribute('aria-pressed', String(selected));
-            }
-            $('structure-report').hidden = mode !== 'headers';
-            $('structure-symbols').hidden = mode !== 'symbols';
-            generation++;
-            loading = false;
-            refresh();
-        };
+        button.onclick = () => setMode(button.dataset.structureView);
     });
     form.oninput = () => {
         dirty = true;

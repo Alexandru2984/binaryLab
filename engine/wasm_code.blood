@@ -1,0 +1,341 @@
+namespace binarylab
+
+priv const WASM_INSTRUCTION_PAGE: u64 = 128
+priv const WASM_VECTOR_LIMIT: u64 = 65536
+priv const WASM_PREVIEW_LIMIT: u64 = 16
+
+@derive(std.Json)
+pub struct WasmInstruction {
+    pub offset: u64
+    pub length: u64
+    pub depth: u64
+    pub mnemonic: str
+    pub operands: str
+    pub target: u32
+}
+
+@derive(std.Json)
+pub struct WasmLocal {
+    pub offset: u64
+    pub length: u64
+    pub count: u64
+    pub value_type: str
+}
+
+@derive(std.Json)
+pub struct WasmCodePage {
+    pub instructions: Vec<WasmInstruction>
+    pub locals: Vec<WasmLocal>
+    pub local_count: u64
+    pub local_groups: u64
+    pub next: u32
+    pub depth: u64
+    pub complete: bool
+    pub warnings: Vec<str>
+}
+
+priv fn wasm_signed(data: [u8], mut cursor: u64, end: u64, bits: u64) -> Option<i64> {
+    let value: u64 = 0
+    for i in 0..(bits + 6) / 7 {
+        if cursor >= end { return .None }
+        let byte = data[cursor].to_u64()
+        cursor += 1
+        let shift = i * 7
+        let remaining = bits - shift
+        let payload = byte & 127
+        if remaining < 7 {
+            let mask = (1u64 << remaining) - 1
+            let high = 127 ^ mask
+            let negative = payload & (1u64 << (remaining - 1)) != 0
+            if payload & high != (if negative { high } else { 0u64 }) { return .None }
+            value |= (payload & mask) << shift
+        } else { value |= payload << shift }
+        if byte & 128 == 0 {
+            let used = std.num.min(bits, shift + 7)
+            if byte & 64 != 0 && used < 64 { value |= std.u64.MAX << used }
+            return .Some(value.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn wasm_heap_type(data: [u8], mut cursor: u64, end: u64) -> Option<str> {
+    if cursor >= end { return .None }
+    let heap = wasm_heap_name(data[cursor])
+    if heap != "" { cursor += 1; return .Some(heap) }
+    match wasm_signed(data, mut cursor, end, 33) {
+        .Some(index) => { if index >= 0 { .Some("type ${index}") } else { .None } },
+        .None => .None
+    }
+}
+
+priv fn wasm_block_type(data: [u8], mut cursor: u64, end: u64) -> Option<str> {
+    if cursor >= end { return .None }
+    let code = data[cursor]
+    if code == 0x40 { cursor += 1; return .Some("") }
+    if code == 99 || code == 100 || code >= 105 && code <= 116 || code >= 123 && code <= 127 {
+        return wasm_link_type(data, mut cursor, end, false)
+    }
+    match wasm_signed(data, mut cursor, end, 33) {
+        .Some(index) => { if index >= 0 { .Some("type ${index}") } else { .None } },
+        .None => .None
+    }
+}
+
+priv fn wasm_index_args(data: [u8], mut cursor: u64, count: u64, mut target: u32, direct: bool) -> Option<str> {
+    let operands = ""
+    for i in 0..count {
+        let index = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        if i != 0 { operands.push(" ") }
+        operands.push("${index}")
+        if direct && i == 0 { target = index.to_u32() }
+    }
+    .Some(operands)
+}
+
+priv fn wasm_memory_arg(data: [u8], mut cursor: u64) -> Option<str> {
+    let flags = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    if flags >= 128 { return .None }
+    let memory: u64 = 0
+    if flags & 64 != 0 {
+        memory = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    }
+    let offset = match wasm_link_u64(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    let align = flags & 63
+    .Some("memory ${memory} align_exp=${align} offset=${offset}")
+}
+
+priv fn wasm_branch_table(data: [u8], mut cursor: u64) -> Option<str> {
+    let count = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    if count > WASM_VECTOR_LIMIT { return .None }
+    let operands = ""
+    for i in 0..count {
+        let label = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        if i < WASM_PREVIEW_LIMIT { operands.push("${label} ") }
+    }
+    if count > WASM_PREVIEW_LIMIT { operands.push("… ") }
+    let fallback = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    operands.push("default=${fallback}")
+    .Some(operands)
+}
+
+priv fn wasm_typed_select(data: [u8], mut cursor: u64) -> Option<str> {
+    let count = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    if count > WASM_VECTOR_LIMIT { return .None }
+    let operands = ""
+    for i in 0..count {
+        let value_type = match wasm_link_type(data, mut cursor, data.len(), false) { .Some(value) => value, .None => return .None }
+        if i < WASM_PREVIEW_LIMIT {
+            if i != 0 { operands.push(" ") }
+            operands.push(value_type)
+        }
+    }
+    if count > WASM_PREVIEW_LIMIT { operands.push(" …") }
+    .Some(operands)
+}
+
+priv fn wasm_try_table(data: [u8], mut cursor: u64) -> Option<str> {
+    let operands = match wasm_block_type(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    let count = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    if count > WASM_VECTOR_LIMIT { return .None }
+    for i in 0..count {
+        if cursor >= data.len() || data[cursor] > 3 { return .None }
+        let kind = data[cursor]
+        cursor += 1
+        let catch_name = match kind { 0 => "catch", 1 => "catch_ref", 2 => "catch_all", _ => "catch_all_ref" }
+        let tag: u64 = 0
+        if kind < 2 { tag = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None } }
+        let label = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        if i < WASM_PREVIEW_LIMIT {
+            operands.push(" ${catch_name}")
+            if kind < 2 { operands.push(" ${tag}") }
+            operands.push(" ${label}")
+        }
+    }
+    if count > WASM_PREVIEW_LIMIT { operands.push(" …") }
+    .Some(operands)
+}
+
+priv fn wasm_simd_args(data: [u8], mut cursor: u64, code: u64) -> Option<str> {
+    if code <= 11 || code == 92 || code == 93 { return wasm_memory_arg(data, mut cursor) }
+    if code == 12 || code == 13 {
+        if data.len() - cursor < 16 { return .None }
+        let operands = ""
+        for i in 0..16u64 {
+            let byte = data[cursor + i]
+            if i != 0 { operands.push(" ") }
+            if code == 12 { operands.push(hex_value(byte.to_u64(), 2)) }
+            else {
+                if byte > 31 { return .None }
+                operands.push("${byte}")
+            }
+        }
+        cursor += 16
+        return .Some(operands)
+    }
+    let operands = ""
+    if code >= 84 && code <= 91 {
+        operands = match wasm_memory_arg(data, mut cursor) { .Some(value) => value, .None => return .None }
+    }
+    if code >= 21 && code <= 34 || code >= 84 && code <= 91 {
+        if cursor >= data.len() { return .None }
+        let lane = data[cursor]
+        cursor += 1
+        if operands != "" { operands.push(" ") }
+        operands.push("lane=${lane}")
+    }
+    .Some(operands)
+}
+
+priv fn wasm_gc_args(data: [u8], mut cursor: u64, code: u64, mut target: u32) -> Option<str> {
+    if code == 15 || code >= 26 { return .Some("") }
+    if code >= 20 && code <= 23 {
+        let heap = match wasm_heap_type(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        return .Some(if code & 1 == 0 { "ref ${heap}" } else { "ref null ${heap}" })
+    }
+    if code == 24 || code == 25 {
+        if cursor >= data.len() || data[cursor] > 3 { return .None }
+        let flags = data[cursor]
+        cursor += 1
+        let label = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        let source = match wasm_heap_type(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        let destination = match wasm_heap_type(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        let source_type = if flags & 1 != 0 { "ref null ${source}" } else { "ref ${source}" }
+        let destination_type = if flags & 2 != 0 { "ref null ${destination}" } else { "ref ${destination}" }
+        return .Some("${label} (${source_type}) (${destination_type})")
+    }
+    let count = if code >= 2 && code <= 5 || code >= 8 && code <= 10 || code >= 17 && code <= 19 { 2u64 } else { 1u64 }
+    wasm_index_args(data, mut cursor, count, mut target, false)
+}
+
+priv fn wasm_scalar_args(data: [u8], mut cursor: u64, code: u8, mut target: u32) -> Option<str> {
+    match code {
+        2 | 3 | 4 | 6 => wasm_block_type(data, mut cursor, data.len()),
+        7 | 8 | 9 | 12 | 13 | 20 | 21 | 24 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 63 | 64 | 213 | 214 =>
+            wasm_index_args(data, mut cursor, 1, mut target, false),
+        16 | 18 | 210 => wasm_index_args(data, mut cursor, 1, mut target, true),
+        17 | 19 => wasm_index_args(data, mut cursor, 2, mut target, false),
+        14 => wasm_branch_table(data, mut cursor),
+        28 => wasm_typed_select(data, mut cursor),
+        31 => wasm_try_table(data, mut cursor),
+        65 | 66 => {
+            match wasm_signed(data, mut cursor, data.len(), if code == 65 { 32u64 } else { 64u64 }) {
+                .Some(value) => .Some("${value}"), .None => .None
+            }
+        }
+        67 | 68 => {
+            let width = if code == 67 { 4u64 } else { 8u64 }
+            match read_uint(data, cursor, width, true) {
+                .Some(bits) => { cursor += width; .Some("bits ${hex_value(bits, width * 2)}") },
+                .None => .None
+            }
+        }
+        208 => wasm_heap_type(data, mut cursor, data.len()),
+        _ => { if code >= 40 && code <= 62 { wasm_memory_arg(data, mut cursor) } else { .Some("") } }
+    }
+}
+
+priv fn wasm_decode(data: [u8], mut cursor: u64, depth: u64) -> Option<WasmInstruction> {
+    let start = cursor
+    let opcode = data[cursor]
+    cursor += 1
+    let name = ""
+    let args = ""
+    let target = NOT_FOUND
+    if opcode >= 0xfb && opcode <= 0xfe {
+        let code = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+        name = match opcode { 0xfb => wasm_opcode_fb(code), 0xfc => wasm_opcode_fc(code), 0xfd => wasm_opcode_fd(code), _ => wasm_opcode_fe(code) }
+        if name == "" { return .None }
+        let operands: Option<str> = if opcode == 0xfb {
+            wasm_gc_args(data, mut cursor, code, mut target)
+        } else if opcode == 0xfc {
+            wasm_index_args(data, mut cursor, if code == 8 || code == 10 || code == 12 || code == 14 { 2u64 } else if code >= 8 { 1u64 } else { 0u64 }, mut target, false)
+        } else if opcode == 0xfd {
+            wasm_simd_args(data, mut cursor, code)
+        } else if code == 3 {
+            if cursor >= data.len() || data[cursor] != 0 { return .None }
+            cursor += 1
+            .Some("")
+        } else { wasm_memory_arg(data, mut cursor) }
+        args = match operands { .Some(value) => value, .None => return .None }
+    } else {
+        name = wasm_opcode_00(opcode.to_u64())
+        if name == "" { return .None }
+        args = match wasm_scalar_args(data, mut cursor, opcode, mut target) { .Some(value) => value, .None => return .None }
+    }
+    .Some(WasmInstruction { offset: start, length: cursor - start, depth: depth, mnemonic: name, operands: args, target: target })
+}
+
+priv fn wasm_locals(data: [u8], mut cursor: u64, mut page: WasmCodePage) -> bool {
+    let count = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return false }
+    if count > WASM_VECTOR_LIMIT { return false }
+    page.local_groups = count
+    for i in 0..count {
+        let start = cursor
+        let length = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return false }
+        let value_type = match wasm_link_type(data, mut cursor, data.len(), false) { .Some(value) => value, .None => return false }
+        if length > 4294967295 - page.local_count { return false }
+        page.local_count += length
+        if i < 128 { page.locals.push(WasmLocal { offset: start, length: cursor - start, count: length, value_type: value_type }) }
+    }
+    true
+}
+
+pub fn wasm_disassemble(data: [u8], from: u64, initial_depth: u64) -> WasmCodePage {
+    let page = WasmCodePage { instructions: [], locals: [], local_count: 0, local_groups: 0, next: NOT_FOUND, depth: initial_depth, complete: false, warnings: [] }
+    let cursor: u64 = 0
+    if data.len() > MAX_FILE_BYTES || !wasm_locals(data, mut cursor, mut page) {
+        page.warnings.push("Malformed or unsupported WebAssembly local declarations.")
+        return page
+    }
+    if from != 0 {
+        if from < cursor || from >= data.len() || initial_depth > from {
+            page.warnings.push("Invalid instruction page position.")
+            return page
+        }
+        cursor = from
+    } else if initial_depth != 0 {
+        page.warnings.push("Invalid initial control depth.")
+        return page
+    }
+    let depth = initial_depth
+    while cursor < data.len() && page.instructions.len() < WASM_INSTRUCTION_PAGE {
+        let start = cursor
+        let opcode = data[cursor]
+        let closing = opcode == 0x0b || opcode == 0x18
+        let alternate = opcode == 5 || opcode == 7 || opcode == 25
+        if (alternate || opcode == 0x18) && depth == 0 {
+            page.warnings.push("Unexpected control instruction at body offset ${hex_value(start, 8)}.")
+            return page
+        }
+        let level = if (closing || alternate) && depth > 0 { depth - 1 } else { depth }
+        let instruction = match wasm_decode(data, mut cursor, level) {
+            .Some(value) => value,
+            .None => {
+                page.warnings.push("Unknown, unsupported or malformed opcode ${hex_value(opcode.to_u64(), 2)} at body offset ${hex_value(start, 8)}. Decoding stopped.")
+                return page
+            }
+        }
+        page.instructions.push(instruction)
+        if opcode == 0x0b && depth == 0 {
+            page.complete = cursor == data.len()
+            if !page.complete { page.warnings.push("Unexpected bytes after the function end instruction.") }
+            return page
+        }
+        if closing { depth -= 1 }
+        else if opcode == 2 || opcode == 3 || opcode == 4 || opcode == 6 || opcode == 31 { depth += 1 }
+    }
+    page.depth = depth
+    if cursor < data.len() { page.next = cursor.to_u32() }
+    else { page.warnings.push("Function body is missing its final end instruction.") }
+    page
+}
+
+@export("bl_wasm_disasm") pub fn export_wasm_disasm(data: [u8], from: u32, depth: u32, mut out: [u8]) -> u32 {
+    let page = wasm_disassemble(data, from.to_u64(), depth.to_u64())
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

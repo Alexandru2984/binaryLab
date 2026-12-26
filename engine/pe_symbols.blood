@@ -150,7 +150,7 @@ priv fn pe_imports(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout) -> 
             if collect_symbol(mut scan, SymbolEntry {
                 name: name, module: module.clone(), category: 1, detail: detail,
                 value: if first == 0 { "No IAT" } else if iat_rva > 4294967295 { "Invalid IAT RVA" } else { "IAT ${hex_value(iat_rva, 8)}" },
-                record_offset: at, record_length: layout.width, target_offset: target.offset, target_length: target.length
+                record_offset: at, record_length: layout.width, target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
             }) { return true }
         } else { false }
         if !terminated { symbol_warning(mut scan, "A PE import lookup table is unterminated or exceeds the scan limit.") }
@@ -187,7 +187,7 @@ priv fn pe_export_entry(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout
     collect_symbol(mut scan, SymbolEntry {
         name: name.clone(), module: module.clone(), category: 2, detail: detail,
         value: "RVA ${hex_value(rva, 8)}", record_offset: at, record_length: 4,
-        target_offset: target.offset, target_length: target.length
+        target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
     })
 }
 

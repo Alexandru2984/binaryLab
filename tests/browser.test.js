@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, BPS patches and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -400,7 +400,7 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     assert.equal(await page.locator('#alignment-apply').isDisabled(), true);
 
     // The worker must reject stale change IDs independently of the interface.
-    const rejected = await page.evaluate(async () => {
+    const rejected = await page.evaluate(async wasmBytes => {
         const worker = new Worker(new URL('./engine-worker.js', location.href), { type: 'module' });
         let id = 0;
         function request(action, params = {}) {
@@ -427,10 +427,14 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
             const plan = await request('replacementPlan', { needle: Uint8Array.of(4), masks: new Uint8Array(), replacement: Uint8Array.of(5) });
             await request('edit', { offset: 1, removed: 1, bytes: Uint8Array.of(8) });
             const stalePlan = await request('applyReplacement', { id: plan.result.id });
+            await request('open', { side: 'primary', file: new File([Uint8Array.from(wasmBytes)], 'code.wasm') });
+            const code = await request('openWasmFunction', { side: 'primary', index: 1 });
+            await request('edit', { offset: 0, removed: 1, bytes: Uint8Array.of(1) });
+            const staleCode = await request('wasmCodePage', { id: code.result.id, index: 1 });
             return !stale.ok && stale.error.includes('comparison changed') && !stalePreview.ok && stalePreview.error.includes('comparison changed') &&
-                !stalePlan.ok && stalePlan.error.includes('replacement plan changed');
+                !stalePlan.ok && stalePlan.error.includes('replacement plan changed') && !staleCode.ok && staleCode.error.includes('session has expired');
         } finally { worker.terminate(); }
-    });
+    }, Array.from(wasmCodeFixture()));
     assert.equal(rejected, true);
     await page.setViewportSize({ width: 1440, height: 900 });
     const searchSource = Buffer.from([0xab, 0x1f, 0xab, 0x2f, 0xae, 0x5f, 0x11]);
@@ -546,6 +550,52 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     await previewReplacement('hex', '00');
     await page.locator('#replace-status').getByText('A replacement batch is limited to 65,536 matches.').waitFor();
     assert.equal(await page.locator('#replace-all').isDisabled(), true);
+    const codeFixture = wasmCodeFixture();
+    await page.locator('#file').setInputFiles({ name: 'code.wasm', mimeType: 'application/octet-stream', buffer: codeFixture });
+    await page.locator('#file-name').getByText('code.wasm', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'WASM code', exact: true }).click();
+    await page.locator('#wasm-code-results').getByText('named_run', { exact: true }).waitFor();
+    await page.locator('#wasm-next').click();
+    await page.locator('#wasm-code-results').getByText('last', { exact: true }).waitFor();
+    assert.equal(await page.locator('#wasm-next').isDisabled(), true);
+    await page.locator('#wasm-previous').click();
+    await page.locator('#wasm-code-results').getByText('named_run', { exact: true }).waitFor();
+    await page.locator('#wasm-function-query').fill('named_');
+    await page.locator('#wasm-function-filter').click();
+    await page.locator('#wasm-code-status').getByText(/1 shown · 71/).waitFor();
+    await page.locator('.wasm-function').getByText('named_run', { exact: true }).click();
+    await page.locator('#wasm-code-status').getByText(/128 instructions/).waitFor();
+    await page.locator('.wasm-locals summary').click();
+    await page.locator('.wasm-local').getByText(/2 × i32/).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Selected 2 B'));
+    await page.locator('#wasm-next').click();
+    await page.locator('.wasm-mnemonic').getByText('i32.const', { exact: true }).waitFor();
+    const constant = page.locator('.wasm-instruction').filter({ has: page.getByText('i32.const', { exact: true }) });
+    const constantOffset = (await constant.locator('.wasm-offset').textContent()).split(' · ')[0];
+    await constant.locator('.wasm-instruction-record').click();
+    await page.waitForFunction(offset => document.getElementById('selection-label').textContent.includes(offset), constantOffset);
+    assert.equal(await page.locator('#wasm-next').isDisabled(), true);
+    await page.locator('#wasm-previous').click();
+    await page.locator('.wasm-mnemonic').getByText('block', { exact: true }).waitFor();
+    await page.locator('#wasm-next').click();
+    await page.locator('.wasm-call').getByText('Open function 0', { exact: true }).click();
+    await page.locator('#wasm-code-results').getByText('Imported functions have no local code body.').waitFor();
+    await page.locator('#wasm-back').click();
+    await page.locator('.wasm-function').getByText('named_run', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Symbols', exact: true }).click();
+    await filterSymbols('2', 'run');
+    await page.locator('.symbol-entry').filter({ has: page.getByText('run', { exact: true }) })
+        .getByRole('button', { name: 'Open function 1', exact: true }).click();
+    await page.locator('#wasm-function-heading').getByText('named_run', { exact: true }).waitFor();
+
+    await page.locator('#comparison-file').setInputFiles({ name: 'code-b.wasm', mimeType: 'application/octet-stream', buffer: codeFixture });
+    await page.locator('#comparison-name').getByText('code-b.wasm', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await page.locator('.wasm-function').getByText('named_run', { exact: true }).click();
+    await page.locator('.wasm-mnemonic').getByText('block', { exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.startsWith('B ·'));
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);

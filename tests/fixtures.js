@@ -256,3 +256,24 @@ export function wasmManyExportsFixture(count, repetitive = false) {
         wasmSection(10, [[2, 0, 0x0b]])
     ]);
 }
+
+export function wasmCodeFixture() {
+    const run = Buffer.from([2, 2, 0x7f, 1, 0x7e, 0x02, 0x40,
+        ...Array(130).fill(1), 0x41, 0x7f, 0x1a, 0x10, 0, 0x0b, 0x10, 2, 0x0b]);
+    const bodies = [run, ...Array.from({ length: 69 }, () => Buffer.from([0, 0x0b]))];
+    const names = wasmVector([
+        Buffer.concat([wasmNumber(1), wasmName('named_run')]),
+        Buffer.concat([wasmNumber(2), wasmName('helper')]),
+        Buffer.concat([wasmNumber(70), wasmName('last')])
+    ]);
+    const custom = Buffer.concat([wasmName('name'), Buffer.of(1), wasmNumber(names.length), names]);
+    return Buffer.concat([
+        Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
+        wasmSection(1, [[0x60, 0, 0]]),
+        wasmSection(2, [wasmImport('env', 'log', [0, 0]), wasmImport('env', 'memory', [2, 0, 1])]),
+        wasmSection(3, bodies.map(() => [0])),
+        wasmSection(7, [wasmExport('run', 0, 1), wasmExport('exported', 0, 3)]),
+        wasmSection(10, bodies.map(body => Buffer.concat([wasmNumber(body.length), body]))),
+        Buffer.of(0), wasmNumber(custom.length), custom
+    ]);
+}

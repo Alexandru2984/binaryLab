@@ -45,13 +45,7 @@ priv fn wasm_link_type(data: [u8], mut cursor: u64, end: u64, reference_only: bo
     if heap != "" { return .Some("${heap}ref") }
     if code == 99 || code == 100 {
         if cursor >= end { return .None }
-        let name = wasm_heap_name(data[cursor])
-        if name != "" { cursor += 1 }
-        else {
-            let index = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return .None }
-            if data[cursor - 1] & 64 != 0 { return .None }
-            name = "type ${index}"
-        }
+        let name = match wasm_heap_type(data, mut cursor, end) { .Some(value) => value, .None => return .None }
         return .Some(if code == 99 { "ref null ${name}" } else { "ref ${name}" })
     }
     if reference_only { return .None }
@@ -156,7 +150,8 @@ priv fn wasm_imports(mut scan: SymbolScan, data: [u8], span: FileSpan, mut impor
         if kind == 0 { imported_functions += 1 }
         if scan.category != 2 && collect_symbol(mut scan, SymbolEntry {
             name: name, module: module, category: 1, detail: detail, value: "Index ${index}",
-            record_offset: start, record_length: cursor - start, target_offset: 0, target_length: 0
+            record_offset: start, record_length: cursor - start, target_offset: 0, target_length: 0,
+            function_index: if kind == 0 && complete { index.to_u32() } else { NOT_FOUND }
         }) { return true }
     }
     if count > SYMBOL_SCAN_LIMIT {
@@ -169,8 +164,15 @@ priv fn wasm_imports(mut scan: SymbolScan, data: [u8], span: FileSpan, mut impor
     false
 }
 
-priv fn wasm_code_spans(mut scan: SymbolScan, data: [u8], functions: FileSpan, code: FileSpan) -> Vec<FileSpan> {
-    let spans: Vec<FileSpan> = []
+@derive(Copy)
+priv struct WasmBody {
+    pub span: FileSpan
+    pub type_index: u64
+}
+
+priv fn wasm_code_spans(mut scan: SymbolScan, data: [u8], functions: FileSpan, code: FileSpan) -> Vec<WasmBody> {
+    let spans: Vec<WasmBody> = []
+    let types: Vec<u64> = []
     if functions.offset == 0 && code.offset == 0 { return spans }
     if functions.offset == 0 || code.offset == 0 { symbol_warning(mut scan, "WebAssembly function or code section is missing."); return spans }
     let f = functions.offset
@@ -180,23 +182,23 @@ priv fn wasm_code_spans(mut scan: SymbolScan, data: [u8], functions: FileSpan, c
     }
     for _i in 0..std.num.min(declared, SYMBOL_SCAN_LIMIT) {
         match wasm_link_u32(data, mut f, f_end) {
-            .Some(_value) => {},
+            .Some(value) => { types.push(value) },
             .None => { symbol_warning(mut scan, "Truncated WebAssembly function type indices."); return spans }
         }
     }
     if declared <= SYMBOL_SCAN_LIMIT && f != f_end { symbol_warning(mut scan, "Unexpected bytes after the WebAssembly function vector."); return spans }
     let cursor = code.offset
     let end = code.offset + code.length
-    let count = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return spans }
+    let count = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed WebAssembly code count."); return spans } }
     if count != declared { symbol_warning(mut scan, "WebAssembly function and code counts differ."); return spans }
-    for _i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
+    for i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
         let size = match wasm_link_u32(data, mut cursor, end) {
             .Some(value) => value,
             .None => { symbol_warning(mut scan, "Malformed WebAssembly code body size."); return spans }
         }
         if size > end - cursor { symbol_warning(mut scan, "Truncated WebAssembly code body."); return spans }
         if size == 0 { symbol_warning(mut scan, "An empty WebAssembly code body has no selectable bytes.") }
-        spans.push(FileSpan { offset: cursor, length: size })
+        spans.push(WasmBody { span: FileSpan { offset: cursor, length: size }, type_index: types[i] })
         cursor += size
     }
     if count > SYMBOL_SCAN_LIMIT { symbol_warning(mut scan, "WebAssembly code body mapping reached the entry limit.") }
@@ -204,7 +206,7 @@ priv fn wasm_code_spans(mut scan: SymbolScan, data: [u8], functions: FileSpan, c
     spans
 }
 
-priv fn wasm_exports(mut scan: SymbolScan, data: [u8], span: FileSpan, imported_functions: u64, imports_complete: bool, bodies: [FileSpan]) {
+priv fn wasm_exports(mut scan: SymbolScan, data: [u8], span: FileSpan, imported_functions: u64, imports_complete: bool, bodies: [WasmBody]) {
     let cursor = span.offset
     let end = span.offset + span.length
     let count = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed WebAssembly export count."); return } }
@@ -226,14 +228,15 @@ priv fn wasm_exports(mut scan: SymbolScan, data: [u8], span: FileSpan, imported_
         if kind == 0 && imports_complete {
             if index < imported_functions { detail.push(" · Imported function") }
             else if index - imported_functions < bodies.len() {
-                target = bodies[index - imported_functions]
+                target = bodies[index - imported_functions].span
                 detail.push(" · Code body")
             }
         }
         if collect_symbol(mut scan, SymbolEntry {
             name: name, module: "", category: 2, detail: detail, value: "Index ${index}",
             record_offset: start, record_length: cursor - start,
-            target_offset: target.offset, target_length: target.length
+            target_offset: target.offset, target_length: target.length,
+            function_index: if kind == 0 && imports_complete && (index < imported_functions || target.offset != 0) && index < SYMBOL_SCAN_LIMIT { index.to_u32() } else { NOT_FOUND }
         }) { return }
     }
     if count > SYMBOL_SCAN_LIMIT { symbol_warning(mut scan, "WebAssembly export scanning reached the entry limit.") }
@@ -246,10 +249,34 @@ priv fn wasm_symbols(mut scan: SymbolScan, data: [u8]) {
         return
     }
     if scan.category == 3 { return }
+    let sections = wasm_sections(mut scan, data)
+    let imports = sections.imports
+    let exports = sections.exports
+    let functions = sections.functions
+    let code = sections.code
+    let imported_functions: u64 = 0
+    let imports_complete = sections.unambiguous
+    if imports.offset != 0 && wasm_imports(mut scan, data, imports, mut imported_functions, mut imports_complete) { return }
+    if scan.category == 1 || exports.offset == 0 { return }
+    let bodies = if imports_complete { wasm_code_spans(mut scan, data, functions, code) } else { [] }
+    wasm_exports(mut scan, data, exports, imported_functions, imports_complete, bodies)
+}
+
+priv struct WasmSections {
+    pub imports: FileSpan
+    pub exports: FileSpan
+    pub functions: FileSpan
+    pub code: FileSpan
+    pub names: FileSpan
+    pub unambiguous: bool
+}
+
+priv fn wasm_sections(mut scan: SymbolScan, data: [u8]) -> WasmSections {
     let imports = empty_span()
     let exports = empty_span()
     let functions = empty_span()
     let code = empty_span()
+    let names = empty_span()
     let offset: u64 = 8
     let count: u64 = 0
     let unambiguous = true
@@ -261,6 +288,13 @@ priv fn wasm_symbols(mut scan: SymbolScan, data: [u8]) {
         if !contains_range(data, size.end, size.value) { symbol_warning(mut scan, "Truncated WebAssembly section."); break }
         let span = FileSpan { offset: size.end, length: size.value }
         match id {
+            0 => {
+                let cursor = span.offset
+                match wasm_link_name(data, mut cursor, span.offset + span.length) {
+                    .Some(name) => { if name == "name" && names.offset == 0 { names = FileSpan { offset: cursor, length: span.offset + span.length - cursor } } },
+                    .None => {}
+                }
+            }
             2 => { if imports.offset == 0 { imports = span } else { unambiguous = false; symbol_warning(mut scan, "Duplicate WebAssembly import section.") } }
             3 => { if functions.offset == 0 { functions = span } else { unambiguous = false; symbol_warning(mut scan, "Duplicate WebAssembly function section.") } }
             7 => { if exports.offset == 0 { exports = span } else { symbol_warning(mut scan, "Duplicate WebAssembly export section.") } }
@@ -271,10 +305,5 @@ priv fn wasm_symbols(mut scan: SymbolScan, data: [u8]) {
         count += 1
     }
     if offset < data.len() && count == SYMBOL_SECTION_LIMIT { symbol_warning(mut scan, "Only the first 4,096 WebAssembly sections are searched.") }
-    let imported_functions: u64 = 0
-    let imports_complete = unambiguous
-    if imports.offset != 0 && wasm_imports(mut scan, data, imports, mut imported_functions, mut imports_complete) { return }
-    if scan.category == 1 || exports.offset == 0 { return }
-    let bodies = if imports_complete { wasm_code_spans(mut scan, data, functions, code) } else { [] }
-    wasm_exports(mut scan, data, exports, imported_functions, imports_complete, bodies)
+    WasmSections { imports: imports, exports: exports, functions: functions, code: code, names: names, unambiguous: unambiguous }
 }

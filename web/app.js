@@ -1,6 +1,7 @@
 import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
 import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
+import { setupWasmCode } from './wasm-code.js';
 import { setupAlignment } from './alignment.js';
 import { setupSearch } from './search.js';
 import { parseHex, parseSearchPattern } from './patterns.js';
@@ -70,7 +71,8 @@ const inspectorOptions = {
     }
 };
 const analysis = setupAnalysis(inspectorOptions);
-const symbols = setupSymbols(inspectorOptions);
+const codeView = setupWasmCode(inspectorOptions);
+const symbols = setupSymbols({ ...inspectorOptions, codeView });
 const alignment = setupAlignment({
     ...inspectorOptions,
     getBusy: () => busy,

@@ -1,0 +1,148 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct WasmFunction {
+    pub index: u64
+    pub type_index: u64
+    pub name: str
+    pub imported: bool
+    pub record_offset: u64
+    pub record_length: u64
+    pub body_offset: u64
+    pub body_length: u64
+}
+
+@derive(std.Json)
+pub struct WasmFunctionPage {
+    pub functions: Vec<WasmFunction>
+    pub warnings: Vec<str>
+    pub total: u64
+    pub next: u32
+}
+
+priv fn wasm_function_imports(mut scan: SymbolScan, data: [u8], span: FileSpan, mut entries: Vec<WasmFunction>) -> bool {
+    let cursor = span.offset
+    let end = cursor + span.length
+    let count = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return false }
+    for _i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
+        let start = cursor
+        let module = match wasm_link_name(data, mut cursor, end) { .Some(value) => value, .None => return false }
+        let name = match wasm_link_name(data, mut cursor, end) { .Some(value) => value, .None => return false }
+        if cursor >= end { return false }
+        let kind = data[cursor]
+        cursor += 1
+        if kind == 0 {
+            let index = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return false }
+            entries.push(WasmFunction {
+                index: entries.len(), type_index: index, name: "${module}.${name}", imported: true,
+                record_offset: start, record_length: cursor - start, body_offset: 0, body_length: 0
+            })
+        } else {
+            match wasm_import_descriptor(data, mut cursor, end, kind) { .Some(_value) => {}, .None => return false }
+        }
+    }
+    if count > SYMBOL_SCAN_LIMIT { symbol_warning(mut scan, "WebAssembly import scanning reached the entry limit."); return false }
+    cursor == end
+}
+
+priv fn wasm_function_exports(data: [u8], span: FileSpan, mut entries: [WasmFunction]) -> bool {
+    let cursor = span.offset
+    let end = cursor + span.length
+    let count = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return false }
+    for _i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
+        let name = match wasm_link_name(data, mut cursor, end) { .Some(value) => value, .None => return false }
+        if cursor >= end || data[cursor] > 4 { return false }
+        let kind = data[cursor]
+        cursor += 1
+        let index = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return false }
+        if kind == 0 && index < entries.len() && entries[index].name == "" { entries[index].name = name }
+    }
+    count <= SYMBOL_SCAN_LIMIT && cursor == end
+}
+
+priv fn wasm_function_names(data: [u8], span: FileSpan, mut entries: [WasmFunction]) -> bool {
+    let cursor = span.offset
+    let end = cursor + span.length
+    let subsections: u64 = 0
+    while cursor < end && subsections < SYMBOL_SECTION_LIMIT {
+        let id = data[cursor]
+        cursor += 1
+        let size = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return false }
+        if size > end - cursor { return false }
+        let stop = cursor + size
+        if id == 1 {
+            let count = match wasm_link_u32(data, mut cursor, stop) { .Some(value) => value, .None => return false }
+            for _i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
+                let index = match wasm_link_u32(data, mut cursor, stop) { .Some(value) => value, .None => return false }
+                let name = match wasm_link_name(data, mut cursor, stop) { .Some(value) => value, .None => return false }
+                if index < entries.len() && name != "" { entries[index].name = name }
+            }
+            return count <= SYMBOL_SCAN_LIMIT && cursor == stop
+        }
+        cursor = stop
+        subsections += 1
+    }
+    cursor == end
+}
+
+pub fn wasm_functions(data: [u8], from: u64, query: str) -> WasmFunctionPage {
+    let scan = SymbolScan {
+        page: SymbolPage { format: "WASM", entries: [], warnings: [], next: NOT_FOUND },
+        from: 0, seen: 0, category: 2, query: ""
+    }
+    let page = WasmFunctionPage { functions: [], warnings: [], total: 0, next: NOT_FOUND }
+    if data.len() < 8 || data.len() > MAX_FILE_BYTES || !std.bytes.eq(data[..4], b"\x00asm") || number(data, 4, 4, true) != 1 {
+        page.warnings.push("Only core WebAssembly version 1 modules are supported.")
+        return page
+    }
+    if from > SYMBOL_SCAN_LIMIT || query.len() > 512 {
+        page.warnings.push("Function scan settings exceed the supported limits.")
+        return page
+    }
+    let sections = wasm_sections(mut scan, data)
+    let entries: Vec<WasmFunction> = []
+    if sections.unambiguous {
+        let imports_complete = sections.imports.offset == 0 || wasm_function_imports(mut scan, data, sections.imports, mut entries)
+        if imports_complete {
+            let bodies = wasm_code_spans(mut scan, data, sections.functions, sections.code)
+            let limit = std.num.min(bodies.len(), SYMBOL_SCAN_LIMIT - entries.len())
+            for i in 0..limit {
+                let body = bodies[i]
+                entries.push(WasmFunction {
+                    index: entries.len(), type_index: body.type_index, name: "", imported: false,
+                    record_offset: body.span.offset, record_length: body.span.length,
+                    body_offset: body.span.offset, body_length: body.span.length
+                })
+            }
+            if limit < bodies.len() { symbol_warning(mut scan, "WebAssembly function catalog reached the entry limit.") }
+            if sections.exports.offset != 0 && !wasm_function_exports(data, sections.exports, mut entries[..]) {
+                symbol_warning(mut scan, "WebAssembly export names are incomplete.")
+            }
+            if sections.names.offset != 0 && !wasm_function_names(data, sections.names, mut entries[..]) {
+                symbol_warning(mut scan, "WebAssembly function names are incomplete.")
+            }
+        } else { symbol_warning(mut scan, "WebAssembly imports are incomplete; defined function indices cannot be resolved.") }
+    }
+    page.total = entries.len()
+    for i in std.num.min(from, entries.len())..entries.len() {
+        let entry = entries[i]
+        if query != "" && !std.text.contains(entry.name, query) && !std.text.contains("${entry.index}", query) { continue }
+        if page.functions.len() >= SYMBOL_PAGE_SIZE { page.next = i.to_u32(); break }
+        page.functions.push(WasmFunction {
+            index: entry.index, type_index: entry.type_index, name: entry.name.clone(), imported: entry.imported,
+            record_offset: entry.record_offset, record_length: entry.record_length,
+            body_offset: entry.body_offset, body_length: entry.body_length
+        })
+    }
+    page.warnings = scan.page.warnings
+    page
+}
+
+@export("bl_wasm_functions") pub fn export_wasm_functions(data: [u8], from: u32, query: [u8], mut out: [u8]) -> u32 {
+    let page = wasm_functions(data, from.to_u64(), std.text.from_utf8_lossy(query))
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}
