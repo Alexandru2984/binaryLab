@@ -1,0 +1,81 @@
+namespace binarylab
+
+pub const STRING_PAGE_SIZE: u64 = 64
+pub const STRING_PREVIEW_SIZE: u64 = 160
+
+@export("bl_histogram") pub fn export_histogram(data: [u8], mut counts: [u32]) -> u32 {
+    if counts.len() != 256 || data.len() > MAX_FILE_BYTES { return 0 }
+    for i in 0..256u64 { counts[i] = 0 }
+    for i in 0..data.len() { counts[data[i].to_u64()] += 1 }
+    1u32
+}
+
+@derive(std.Json)
+pub struct ExtractedString {
+    pub offset: u64
+    pub length: u64
+    pub preview: str
+    pub preview_offset: u64
+    pub preview_length: u64
+}
+
+@derive(std.Json)
+pub struct StringPage {
+    pub strings: Vec<ExtractedString>
+    pub next_offset: u64
+}
+
+priv fn printable(data: [u8], at: u64, encoding: u32) -> bool {
+    if encoding == 0 { return at < data.len() && data[at] >= 32 && data[at] < 127 }
+    if !contains_range(data, at, 2) { return false }
+    let char_at = if encoding == 1 { at } else { at + 1 }
+    let zero_at = if encoding == 1 { at + 1 } else { at }
+    data[zero_at] == 0 && data[char_at] >= 32 && data[char_at] < 127
+}
+
+pub fn extract_strings(data: [u8], from: u64, encoding: u32, minimum: u64, needle: [u8]) -> StringPage {
+    let report = StringPage { strings: [], next_offset: data.len() }
+    if from >= data.len() || encoding > 2 || minimum < 2 || minimum > 256 { return report }
+    let width = if encoding == 0 { 1u64 } else { 2u64 }
+    let offset = from
+    while offset < data.len() {
+        if !printable(data, offset, encoding) {
+            offset += 1
+            continue
+        }
+        let start = offset
+        while printable(data, offset, encoding) { offset += width }
+        if (offset - start) / width < minimum { continue }
+        let hit = if needle.len() == 0 { start } else { std.bytes.find(data, start, offset, needle) }
+        if hit >= offset { continue }
+        if report.strings.len() == STRING_PAGE_SIZE {
+            report.next_offset = start
+            break
+        }
+        // Keep a bounded preview near the matched text even for very long runs.
+        let preview_at = if hit - start > 32 * width && (hit - start > 80 * width || hit - start + needle.len() > STRING_PREVIEW_SIZE * width) {
+            hit - 32 * width
+        } else { start }
+        let preview_length = std.num.min(offset - preview_at, STRING_PREVIEW_SIZE * width)
+        let text = std.bytes.Bytes.with_capacity(preview_length / width)
+        for i in 0..preview_length / width {
+            let at = preview_at + i * width + if encoding == 2 { 1u64 } else { 0u64 }
+            text.push_byte(data[at])
+        }
+        report.strings.push(ExtractedString {
+            offset: start, length: offset - start,
+            preview: std.text.from_utf8_lossy(text.view_of()),
+            preview_offset: preview_at, preview_length: preview_length
+        })
+    }
+    report
+}
+
+@export("bl_strings") pub fn export_strings(data: [u8], from: u32, encoding: u32, minimum: u32, needle: [u8], mut out: [u8]) -> u32 {
+    let report = extract_strings(data, from.to_u64(), encoding, minimum.to_u64(), needle)
+    let encoded = std.json.encode(report)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

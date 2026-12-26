@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
@@ -25,7 +26,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, inspection, comparison, download and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, inspection, comparison, analysis, download and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -120,6 +121,67 @@ test('browser end-to-end editing, inspection, comparison, download and privacy',
     await page.locator('#patch').fill('AA');
     await page.getByRole('button', { name: 'Apply' }).click();
     await page.locator('.byte[data-side="primary"][data-offset="0"]').getByText('AA').waitFor();
+    page.once('dialog', dialog => dialog.accept());
+    const sample = Buffer.alloc(8192, 255);
+    sample.set(Buffer.from('HELLO'), 16);
+    sample.set(Buffer.from('FINDER'), 128);
+    sample.set(Buffer.from('Wide text', 'utf16le'), 201);
+    sample.set(Buffer.from('Big endian', 'utf16le').swap16(), 333);
+    sample.set(Buffer.from(Array.from({ length: 70 }, (_, i) => 'record-' + String(i).padStart(3, '0')).join('\0')), 4100);
+    const digest = createHash('sha256').update(sample).digest('hex');
+    await page.locator('#file').setInputFiles({ name: 'analysis.bin', mimeType: 'application/octet-stream', buffer: sample });
+    await page.locator('#file-name').getByText('analysis.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Analysis', exact: true }).click();
+    await page.locator('#analysis-sha256').getByText(digest, { exact: true }).waitFor();
+    assert.equal(await page.locator('.byte-heatmap span').count(), 256);
+    assert.equal(await page.locator('.entropy-grid button').count(), 2);
+    await page.locator('.entropy-grid button').nth(1).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('0x00001000'));
+    await page.getByRole('button', { name: 'Strings', exact: true }).click();
+    await page.locator('.string-result').getByText('FINDER', { exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('0x00000080'));
+    await page.locator('#strings-next').click();
+    await page.locator('.string-result').getByText('record-069', { exact: true }).waitFor();
+    await page.locator('#strings-previous').click();
+    await page.locator('.string-result').getByText('FINDER', { exact: true }).waitFor();
+    await page.locator('#strings-query').fill('record-069');
+    await page.locator('#strings-scan').click();
+    await page.locator('.string-result').getByText('record-069', { exact: true }).click();
+    assert.equal(await page.locator('.string-result').count(), 1);
+    await page.locator('#strings-query').fill('');
+    await page.locator('#strings-encoding').selectOption('1');
+    await page.locator('#strings-scan').click();
+    await page.locator('.string-result').getByText('Wide text', { exact: true }).waitFor();
+    await page.locator('#strings-encoding').selectOption('2');
+    await page.locator('#strings-scan').click();
+    await page.locator('.string-result').getByText('Big endian', { exact: true }).waitFor();
+
+    const second = Buffer.from('second-file');
+    await page.locator('#comparison-file').setInputFiles({ name: 'second.bin', mimeType: 'application/octet-stream', buffer: second });
+    await page.locator('#comparison-name').getByText('second.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Analysis', exact: true }).click();
+    await page.locator('#analysis-side').selectOption('comparison');
+    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    await page.locator('#analysis-sha256').getByText(createHash('sha256').update(second).digest('hex'), { exact: true }).waitFor();
+    await page.locator('#analysis-side').selectOption('primary');
+    await page.locator('#analysis-sha256').getByText(digest, { exact: true }).waitFor();
+    await page.locator('#jump').fill('16');
+    await page.locator('#jump-form').getByRole('button', { name: 'Go' }).click();
+    await page.locator('#edit-mode').selectOption('overwrite');
+    await page.locator('#patch').fill('58');
+    await page.getByRole('button', { name: 'Apply' }).click();
+    const changed = Buffer.from(sample);
+    changed[16] = 88;
+    await page.locator('#analysis-sha256').getByText(createHash('sha256').update(changed).digest('hex'), { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.locator('#analysis-sha256').getByText(digest, { exact: true }).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.locator('#analysis-sha256').getByText(digest, { exact: true }).waitFor();
+    if (process.env.BINARYLAB_ANALYSIS_SCREENSHOT) {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.screenshot({ path: process.env.BINARYLAB_ANALYSIS_SCREENSHOT, fullPage: true });
+    }
     assert.deepEqual(errors, []);
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });

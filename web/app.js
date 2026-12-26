@@ -1,4 +1,5 @@
 import { MAX_FILE_BYTES, MAX_EDIT_BYTES, NOT_FOUND } from './engine.js';
+import { setupAnalysis } from './analysis.js';
 
 const $ = id => document.getElementById(id);
 const worker = new Worker(new URL('./engine-worker.js', import.meta.url), { type: 'module' });
@@ -54,6 +55,17 @@ function element(tag, className = '', text = '') {
 const hex = (value, width = 8) => '0x' + value.toString(16).toUpperCase().padStart(width, '0');
 const bytesLabel = n => n.toLocaleString('en-US') + ' B';
 const totalLength = () => Math.max(state.primary?.length ?? 0, state.comparison?.length ?? 0);
+const analysis = setupAnalysis({
+    rpc, getState: () => state, element, hex, bytesLabel,
+    reportError: error => status(error.message, true),
+    selectRange: async (side, offset, length) => {
+        if (busy) return;
+        lastSearch = lastDiff = null;
+        await selectOffset(offset, side, false, offset + length - 1);
+        status('Selected ' + bytesLabel(length) + ' at ' + hex(offset) + '.');
+    }
+});
+
 const selectedFile = () => state[selection.side];
 const range = () => {
     const length = selectedFile()?.length ?? 0;
@@ -129,6 +141,7 @@ function updateMetadata(next) {
     renderHeading();
     renderStructure();
     renderDiff();
+    analysis.reset();
     updateSelection();
     updateControls();
 }
@@ -350,6 +363,7 @@ function showTab(tab) {
         $('tab-' + button.dataset.tab).hidden = !active;
     });
     if (tab === 'value') renderValues();
+    analysis.setActive(tab === 'analysis');
 }
 document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
 

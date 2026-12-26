@@ -1,6 +1,6 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits and difference detection execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits, difference detection, string extraction and byte histograms execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
 
 ## Features
 
@@ -10,9 +10,11 @@ A browser-based binary inspector, hex editor, and positional comparison tool. Th
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
 - Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
 - Compare a second file at matching offsets, including unequal lengths. Navigate adjacent runs of differing bytes and inspect either file individually.
+- Analyze either file using byte frequencies, Shannon entropy, clickable entropy blocks, printable ASCII and zero-byte ratios, and a SHA-256 fingerprint calculated locally using Web Crypto.
+- Extract printable ASCII strings, including ASCII-range characters encoded as UTF-16LE or UTF-16BE at aligned or unaligned offsets. Filter by a case-sensitive substring, set the minimum character count, and navigate directly to the full matching byte range. Results are paginated in groups of 64 with bounded 160-character previews.
 - Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
 
-Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison is positional; an insertion can shift all following comparisons. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison uses matching offsets. Insertions can shift subsequent comparisons. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
 
 ## Build locally
 
@@ -37,9 +39,11 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 
 - `engine/core.blood` — bounded byte operations and WebAssembly exports.
 - `engine/formats.blood` — structural decoding and JSON reports.
+- `engine/analysis.blood` — bounded byte histograms and string extraction.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
 - `web/app.js` — browser interactions, virtual rendering and presentation.
+- `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.
 
 There is no application server, database, upload endpoint, telemetry, or external runtime dependency. The WebAssembly module has no host imports. The build outputs static files in `dist/`.

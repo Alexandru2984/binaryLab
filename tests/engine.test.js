@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { BinaryEngine, NOT_FOUND, MAX_FILE_BYTES } from '../web/engine.js';
 import { elfFixture, peFixture, wasmFixture } from './fixtures.js';
 
@@ -105,11 +106,102 @@ test('positional comparison handles unequal sizes and complete ranges', () => {
     } finally { engine.free(a); engine.free(b); }
 });
 
-test('maximum size and high unsigned 64-bit values', () => {
+test('maximum size and high unsigned 64-bit values', async () => {
     const a = engine.upload(new Uint8Array(MAX_FILE_BYTES).fill(255));
     try {
         assert.equal(engine.uint(a, 0, 8, true), 0xffffffffffffffffn);
         assert.throws(() => engine.replace(a, 0, 0, Uint8Array.of(1)));
         assert.equal(engine.find(a, Uint8Array.of(255, 255), MAX_FILE_BYTES - 2, false), MAX_FILE_BYTES - 2);
+        const profile = await engine.profile(a);
+        assert.equal(profile.counts[255], MAX_FILE_BYTES);
+        assert.equal(profile.entropy, 0);
+        assert.equal(profile.blocks.length, 128);
+        assert.equal(profile.blocks.at(-1).offset + profile.blocks.at(-1).length, MAX_FILE_BYTES);
+        assert.deepEqual(engine.strings(a), { strings: [], next_offset: MAX_FILE_BYTES });
+        engine.view(a).fill(65);
+        const largeString = engine.strings(a);
+        assert.equal(largeString.strings.length, 1);
+        assert.equal(largeString.strings[0].length, MAX_FILE_BYTES);
+        assert.equal(largeString.strings[0].preview.length, 160);
     } finally { engine.free(a); }
+});
+
+test('byte distribution, precise block entropy and SHA-256', async () => {
+    const bytes = Uint8Array.from({ length: 4096 + 257 }, (_, i) => i < 4096 ? i % 256 : 0);
+    const buffer = engine.upload(bytes);
+    try {
+        const profile = await engine.profile(buffer);
+        assert.equal(profile.length, bytes.length);
+        assert.equal(profile.counts.length, 256);
+        assert.equal(profile.counts[0], 16 + 257);
+        assert.ok(profile.counts.slice(1).every(count => count === 16));
+        assert.equal(profile.counts.reduce((sum, count) => sum + count, 0), bytes.length);
+        assert.deepEqual(profile.blocks, [{ offset: 0, length: 4096, entropy: 8 }, { offset: 4096, length: 257, entropy: 0 }]);
+        assert.equal(profile.sha256, createHash('sha256').update(bytes).digest('hex'));
+    } finally { engine.free(buffer); }
+    const empty = engine.upload(new Uint8Array());
+    try {
+        const profile = await engine.profile(empty);
+        assert.equal(profile.entropy, 0);
+        assert.equal(profile.blocks.length, 0);
+        assert.ok(profile.counts.every(count => count === 0));
+        assert.equal(profile.sha256, createHash('sha256').digest('hex'));
+    } finally { engine.free(empty); }
+});
+
+test('ASCII and unaligned UTF-16 strings, bounded filtering and previews', () => {
+    const bytes = Buffer.concat([
+        Buffer.from([255]), Buffer.from('Hello <world>'), Buffer.from([255]),
+        Buffer.from('Wide LE', 'utf16le'), Buffer.from([255, 255, 255]),
+        Buffer.from('Wide BE', 'utf16le').swap16(), Buffer.from([255]),
+        Buffer.from('A'.repeat(500) + 'FINDME' + 'Z'.repeat(500))
+    ]);
+    const buffer = engine.upload(bytes);
+    try {
+        const ascii = engine.strings(buffer);
+        assert.equal(ascii.strings[0].offset, 1);
+        assert.equal(ascii.strings[0].preview, 'Hello <world>');
+        assert.equal(ascii.strings.at(-1).length, 1006);
+        assert.ok(ascii.strings.at(-1).preview.length <= 160);
+        const little = engine.strings(buffer, { encoding: 1, query: 'Wide LE' });
+        assert.equal(little.strings.length, 1);
+        assert.equal(little.strings[0].offset, 15);
+        assert.equal(little.strings[0].length, 14);
+        const big = engine.strings(buffer, { encoding: 2, query: 'Wide BE' });
+        assert.equal(big.strings.length, 1);
+        assert.equal(big.strings[0].preview, 'Wide BE');
+        const late = engine.strings(buffer, { query: 'FINDME' });
+        assert.equal(late.strings.length, 1);
+        assert.ok(late.strings[0].preview.includes('FINDME'));
+        assert.ok(late.strings[0].preview_offset > late.strings[0].offset);
+        assert.equal(engine.strings(buffer, { query: 'findme' }).strings.length, 0);
+        assert.equal(engine.strings(buffer, { minimum: 256 }).strings.length, 1);
+        assert.throws(() => engine.strings(buffer, { minimum: 1 }), /Invalid/);
+        assert.throws(() => engine.strings(buffer, { query: 'é' }), /ASCII/);
+    } finally { engine.free(buffer); }
+});
+
+test('string pagination returns each match once and resumes at its exact file offset', () => {
+    const bytes = Buffer.from(Array.from({ length: 130 }, (_, i) => 'record-' + String(i).padStart(3, '0')).join('\0'));
+    const buffer = engine.upload(bytes);
+    try {
+        const found = [];
+        let offset = 0;
+        while (offset < bytes.length) {
+            const page = engine.strings(buffer, { offset });
+            assert.ok(page.strings.length <= 64);
+            assert.ok(page.next_offset > offset);
+            found.push(...page.strings);
+            offset = page.next_offset;
+        }
+        assert.equal(found.length, 130);
+        assert.equal(new Set(found.map(match => match.offset)).size, 130);
+        for (const [i, match] of found.entries()) {
+            assert.equal(match.offset, i * 11);
+            assert.equal(match.preview, 'record-' + String(i).padStart(3, '0'));
+        }
+        const filtered = engine.strings(buffer, { query: 'record-129' });
+        assert.equal(filtered.strings[0].offset, 129 * 11);
+        assert.equal(filtered.next_offset, bytes.length);
+    } finally { engine.free(buffer); }
 });

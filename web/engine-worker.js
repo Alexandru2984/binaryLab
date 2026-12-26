@@ -89,6 +89,12 @@ async function handle(engine, action, params) {
             }
             return values;
         }
+        case 'profile':
+        case 'strings': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry) throw new Error('Open the file before analyzing it.');
+            return action === 'profile' ? engine.profile(entry.buffer) : engine.strings(entry.buffer, params);
+        }
         case 'find': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) return NOT_FOUND;

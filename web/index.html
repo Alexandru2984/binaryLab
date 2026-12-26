@@ -59,7 +59,7 @@
           </form>
         </section>
         <aside class="inspector" aria-label="Inspector">
-          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button></nav>
+          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button><button class="tab" data-tab="analysis" aria-selected="false">Analysis</button></nav>
           <section id="tab-value" class="tab-content">
             <div class="section-title"><h2>Data inspector</h2><select id="endian" aria-label="Byte order"><option value="little">Little endian</option><option value="big">Big endian</option></select></div>
             <p id="value-location" class="small-note"></p><dl id="values" class="value-list"></dl>
@@ -67,6 +67,22 @@
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
             <div id="structure-report"></div>
+          </section>
+          <section id="tab-analysis" class="tab-content" hidden>
+            <div class="section-title"><h2>File analysis</h2><select id="analysis-side" aria-label="Analyze file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
+            <div class="analysis-switch" aria-label="Analysis view"><button type="button" class="active" data-analysis-view="statistics" aria-pressed="true">Statistics</button><button type="button" data-analysis-view="strings" aria-pressed="false">Strings</button></div>
+            <p id="analysis-status" class="small-note" role="status" aria-live="polite"></p>
+            <div id="analysis-statistics"></div>
+            <div id="analysis-strings" hidden>
+              <form id="strings-form" class="strings-form">
+                <label for="strings-encoding">Encoding</label><select id="strings-encoding"><option value="0">ASCII</option><option value="1">UTF-16LE (ASCII)</option><option value="2">UTF-16BE (ASCII)</option></select>
+                <label for="strings-minimum">Min. characters</label><input id="strings-minimum" type="number" value="4" min="2" max="256" required>
+                <label for="strings-query">Contains</label><input id="strings-query" maxlength="128" placeholder="Case-sensitive" spellcheck="false">
+                <button id="strings-scan" class="button compact primary" type="submit">Scan strings</button>
+              </form>
+              <div id="strings-results"></div>
+              <div class="strings-pages"><button id="strings-previous" class="button compact" disabled>‹ Previous</button><span id="strings-page"></span><button id="strings-next" class="button compact" disabled>Next ›</button></div>
+            </div>
           </section>
           <section id="tab-diff" class="tab-content" hidden>
             <div class="section-title"><h2>Byte comparison</h2></div>

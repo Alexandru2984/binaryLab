@@ -2,6 +2,18 @@ export const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const MAX_EDIT_BYTES = 1024 * 1024;
 export const NOT_FOUND = 0xffffffff;
 
+function entropy(counts, length) {
+    if (!length) return 0;
+    let result = 0;
+    for (const count of counts) {
+        if (count) {
+            const probability = count / length;
+            result -= probability * Math.log2(probability);
+        }
+    }
+    return result;
+}
+
 export class BinaryEngine {
     constructor(instance) {
         this.exports = instance.exports;
@@ -46,6 +58,61 @@ export class BinaryEngine {
             return JSON.parse(new TextDecoder().decode(this.view(out, 0, size)));
         } finally {
             this.free(out);
+        }
+    }
+
+    async profile(buffer) {
+        // Keep the map bounded to 128 blocks and scan each file byte once.
+        const blockSize = Math.max(4096, Math.ceil(buffer.length / (128 * 4096)) * 4096);
+        const counts = new Uint32Array(256);
+        const blocks = [];
+        const output = this.allocate(counts.byteLength);
+        try {
+            for (let offset = 0; offset < buffer.length; offset += blockSize) {
+                const length = Math.min(blockSize, buffer.length - offset);
+                if (!this.exports.bl_histogram(buffer.ptr + offset, length, output.ptr, 256)) {
+                    throw new Error('The engine rejected the byte histogram.');
+                }
+                const local = new Uint32Array(this.exports.memory.buffer, output.ptr, 256);
+                for (let byte = 0; byte < 256; byte++) counts[byte] += local[byte];
+                blocks.push({ offset, length, entropy: entropy(local, length) });
+            }
+        } finally {
+            this.free(output);
+        }
+        let sha256 = null;
+        if (globalThis.crypto?.subtle) {
+            const digest = await crypto.subtle.digest('SHA-256', this.view(buffer));
+            sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        }
+        return {
+            length: buffer.length, counts, blocks, blockSize, sha256,
+            entropy: entropy(counts, buffer.length)
+        };
+    }
+
+    strings(buffer, { offset = 0, encoding = 0, minimum = 4, query = '' } = {}) {
+        if (!Number.isInteger(offset) || offset < 0 || offset > buffer.length ||
+            ![0, 1, 2].includes(encoding) || !Number.isInteger(minimum) || minimum < 2 || minimum > 256) {
+            throw new Error('Invalid string scan settings.');
+        }
+        if (typeof query !== 'string' || query.length > 128 || !/^[\x20-\x7e]*$/.test(query)) {
+            throw new Error('The filter must contain up to 128 printable ASCII characters.');
+        }
+        const width = encoding === 0 ? 1 : 2;
+        const needle = new Uint8Array(query.length * width);
+        for (let i = 0; i < query.length; i++) needle[i * width + (encoding === 2 ? 1 : 0)] = query.charCodeAt(i);
+        const pattern = this.upload(needle);
+        let output;
+        try {
+            output = this.allocate(128 * 1024);
+            const size = this.exports.bl_strings(buffer.ptr, buffer.length, offset, encoding, minimum,
+                pattern.ptr, pattern.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The string report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(pattern);
         }
     }
 
