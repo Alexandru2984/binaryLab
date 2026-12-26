@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, inspection, aligned comparison, analysis, symbols, BPS patches, download and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -424,10 +424,130 @@ test('browser end-to-end editing, inspection, aligned comparison, analysis, symb
             const updated = await request('alignment');
             await request('open', { side: 'comparison', file: new File([Uint8Array.of(4, 2, 3)], 'new-b.bin') });
             const stalePreview = await request('alignmentPreview', { id: updated.result.id, index: 0 });
-            return !stale.ok && stale.error.includes('comparison changed') && !stalePreview.ok && stalePreview.error.includes('comparison changed');
+            const plan = await request('replacementPlan', { needle: Uint8Array.of(4), masks: new Uint8Array(), replacement: Uint8Array.of(5) });
+            await request('edit', { offset: 1, removed: 1, bytes: Uint8Array.of(8) });
+            const stalePlan = await request('applyReplacement', { id: plan.result.id });
+            return !stale.ok && stale.error.includes('comparison changed') && !stalePreview.ok && stalePreview.error.includes('comparison changed') &&
+                !stalePlan.ok && stalePlan.error.includes('replacement plan changed');
         } finally { worker.terminate(); }
     });
     assert.equal(rejected, true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const searchSource = Buffer.from([0xab, 0x1f, 0xab, 0x2f, 0xae, 0x5f, 0x11]);
+    await page.locator('#file').setInputFiles({ name: 'search.bin', mimeType: 'application/octet-stream', buffer: searchSource });
+    await page.locator('#file-name').getByText('search.bin', { exact: true }).waitFor();
+    await page.locator('#search-mode').selectOption('hex');
+    await page.locator('#search').fill('A? ?F');
+    await page.getByRole('button', { name: 'Find next' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00000000'));
+    await page.getByRole('button', { name: 'Find next' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00000002'));
+    await page.getByRole('button', { name: 'Find previous' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00000000'));
+    await page.getByRole('button', { name: 'Find previous' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00000004'));
+
+    async function waitMatches(count) {
+        const label = count.toLocaleString('en-US') + (count === 1 ? ' match ·' : ' matches ·');
+        await page.waitForFunction(text => document.getElementById('match-status').textContent.startsWith(text), label);
+    }
+    await page.getByRole('button', { name: 'Find all matches' }).click();
+    await waitMatches(3);
+    await page.locator('#match-results').getByText('AE 5F', { exact: true }).waitFor();
+    assert.ok((await page.locator('.byte[data-side="primary"][data-offset="2"]').getAttribute('class')).includes('match'));
+    await page.locator('#match-results').getByText('0x00000004', { exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00000004'));
+
+    const searchB = Buffer.from([0xa1, 0x2f, 0x11, 0xab, 0x3f]);
+    await page.locator('#comparison-file').setInputFiles({ name: 'search-b.bin', mimeType: 'application/octet-stream', buffer: searchB });
+    await page.locator('#comparison-name').getByText('search-b.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.locator('#match-side').selectOption('comparison');
+    await waitMatches(2);
+    await page.locator('#match-results').getByText('0x00000003', { exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x00000003'));
+    await page.getByRole('button', { name: 'Replace all', exact: true }).click();
+    assert.equal(await page.locator('#replace-preview').isDisabled(), true);
+    await page.locator('#match-side').selectOption('primary');
+
+    async function previewReplacement(mode, value) {
+        await page.locator('#replace-mode').selectOption(mode);
+        if (mode !== 'delete') await page.locator('#replace-value').fill(value);
+        await page.locator('#replace-preview').click();
+    }
+    await previewReplacement('hex', 'FF');
+    await page.locator('#replace-status').getByText('Ready to apply as one undoable edit.').waitFor();
+    await page.locator('#replace-plan').getByText('4 B', { exact: true }).waitFor();
+    await page.locator('#replace-value').fill('AA');
+    assert.equal(await page.locator('#replace-all').isDisabled(), true);
+    await previewReplacement('hex', 'FF');
+    await page.locator('#replace-status').getByText('Ready to apply as one undoable edit.').waitFor();
+    if (process.env.BINARYLAB_SEARCH_SCREENSHOT) {
+        await page.screenshot({ path: process.env.BINARYLAB_SEARCH_SCREENSHOT, fullPage: true });
+    }
+    await page.locator('#replace-all').click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Replaced 3 matches'));
+    const replaced = Buffer.from([0xff, 0xff, 0xff, 0x11]);
+    assert.deepEqual((await downloadFile('#export')).bytes, replaced);
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Edit undone'));
+    assert.deepEqual((await downloadFile('#export')).bytes, searchSource);
+    await page.getByRole('button', { name: 'Redo' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Edit redone'));
+    assert.deepEqual((await downloadFile('#export')).bytes, replaced);
+
+    page.once('dialog', dialog => dialog.accept());
+    const adjacent = Buffer.from('AAAAA');
+    await page.locator('#file').setInputFiles({ name: 'adjacent.bin', mimeType: 'application/octet-stream', buffer: adjacent });
+    await page.locator('#file-name').getByText('adjacent.bin', { exact: true }).waitFor();
+    await page.locator('#search-mode').selectOption('text');
+    await page.locator('#search').fill('AA');
+    await page.getByRole('button', { name: 'Find all matches' }).click();
+    await waitMatches(4);
+    await page.getByRole('button', { name: 'Replace all', exact: true }).click();
+    await previewReplacement('delete', '');
+    await page.locator('#replace-status').getByText('Ready to apply as one undoable edit.').waitFor();
+    await page.locator('#replace-plan').getByText('1 B', { exact: true }).waitFor();
+    await page.locator('#replace-all').click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Replaced 2 matches'));
+    assert.equal((await downloadFile('#export')).bytes.toString(), 'A');
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Edit undone'));
+    assert.deepEqual((await downloadFile('#export')).bytes, adjacent);
+    await previewReplacement('text', 'XYZ');
+    await page.locator('#replace-status').getByText('Ready to apply as one undoable edit.').waitFor();
+    await page.locator('#replace-all').click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Replaced 2 matches'));
+    assert.equal((await downloadFile('#export')).bytes.toString(), 'XYZXYZA');
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Edit undone'));
+    assert.deepEqual((await downloadFile('#export')).bytes, adjacent);
+
+    await page.locator('#file').setInputFiles({ name: 'many-matches.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(140, 0xab) });
+    await page.locator('#file-name').getByText('many-matches.bin', { exact: true }).waitFor();
+    await page.locator('#search-mode').selectOption('hex');
+    await page.locator('#search').fill('A?');
+    await page.getByRole('button', { name: 'Find all matches' }).click();
+    await waitMatches(140);
+    await page.locator('#match-next').click();
+    await page.locator('#match-results').getByText('0x00000040', { exact: true }).waitFor();
+    await page.locator('#match-next').click();
+    await page.locator('#match-results').getByText('0x0000008B', { exact: true }).waitFor();
+    assert.equal(await page.locator('#match-next').isDisabled(), true);
+    await page.locator('#match-previous').click();
+    await page.locator('#match-results').getByText('0x00000040', { exact: true }).waitFor();
+
+    await page.locator('#file').setInputFiles({ name: 'too-many.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(70000, 0xff) });
+    await page.locator('#file-name').getByText('too-many.bin', { exact: true }).waitFor();
+    await page.locator('#search').fill('??');
+    await page.getByRole('button', { name: 'Find all matches' }).click();
+    await waitMatches(70000);
+    await page.getByRole('button', { name: 'Replace all', exact: true }).click();
+    await previewReplacement('hex', '00');
+    await page.locator('#replace-status').getByText('A replacement batch is limited to 65,536 matches.').waitFor();
+    assert.equal(await page.locator('#replace-all').isDisabled(), true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });

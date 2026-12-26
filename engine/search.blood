@@ -1,0 +1,178 @@
+namespace binarylab
+
+pub const MAX_SEARCH_BYTES: u64 = 1048576
+pub const MAX_MASKED_BYTES: u64 = 256
+pub const MAX_BATCH_MATCHES: u64 = 65536
+
+@derive(Copy)
+priv struct MatchScan {
+    pub count: u32
+    pub written: u32
+    pub next: u32
+    pub count_all: bool
+}
+
+// The first three output slots hold the page length, count, and continuation offset.
+priv fn record_match(mut scan: MatchScan, mut out: [u32], offset: u64) -> bool {
+    scan.count += 1
+    if scan.written.to_u64() < out.len() - 3 {
+        out[scan.written.to_u64() + 3] = offset.to_u32()
+        scan.written += 1
+        return false
+    }
+    if scan.next == NOT_FOUND { scan.next = offset.to_u32() }
+    !scan.count_all
+}
+
+priv fn pattern_byte(needle: [u8], index: u64, reverse: bool) -> u8 {
+    if reverse { needle[needle.len() - 1 - index] } else { needle[index] }
+}
+
+// A prefix table keeps overlapping exact matches linear even for repetitive large patterns.
+priv fn exact_prefix(needle: [u8], reverse: bool) -> Vec<u32> {
+    let table = Vec.with_capacity<u32>(needle.len())
+    table.push(0u32)
+    let matched: u64 = 0
+    for i in 1..needle.len() {
+        let byte = pattern_byte(needle, i, reverse)
+        while matched > 0 && pattern_byte(needle, matched, reverse) != byte {
+            matched = table[matched - 1].to_u64()
+        }
+        if pattern_byte(needle, matched, reverse) == byte { matched += 1 }
+        table.push(matched.to_u32())
+    }
+    table
+}
+
+priv fn scan_exact(data: [u8], needle: [u8], from: u64, reverse: bool, overlap: bool, mut scan: MatchScan, mut out: [u32]) {
+    let table = exact_prefix(needle, reverse)
+    let end = if reverse { std.num.min(from, data.len() - needle.len()) + needle.len() } else { data.len() }
+    let length = if reverse { end } else { end - from }
+    let matched: u64 = 0
+    for i in 0..length {
+        let at = if reverse { end - 1 - i } else { from + i }
+        let byte = data[at]
+        while matched > 0 && pattern_byte(needle, matched, reverse) != byte { matched = table[matched - 1].to_u64() }
+        if pattern_byte(needle, matched, reverse) == byte { matched += 1 }
+        if matched == needle.len() {
+            let hit = if reverse { at } else { at + 1 - needle.len() }
+            if record_match(mut scan, mut out, hit) { return }
+            matched = if overlap { table[matched - 1].to_u64() } else { 0u64 }
+        }
+    }
+}
+
+// Shift-And stores viable pattern prefixes as four machine words at most.
+priv fn mask_table(needle: [u8], masks: [u8], reverse: bool, words: u64) -> Vec<u64> {
+    let table = Vec.with_capacity<u64>(256 * words)
+    for _i in 0..256 * words { table.push(0u64) }
+    for i in 0..needle.len() {
+        let mask = pattern_byte(masks, i, reverse)
+        let expected = pattern_byte(needle, i, reverse) & mask
+        let word = i / 64
+        let bit = 1u64 << (i % 64)
+        for byte in 0..256u64 {
+            if byte.to_u8() & mask == expected { table[byte * words + word] |= bit }
+        }
+    }
+    table
+}
+
+priv fn scan_masked(data: [u8], needle: [u8], masks: [u8], from: u64, reverse: bool, overlap: bool, mut scan: MatchScan, mut out: [u32]) {
+    let words = (needle.len() + 63) / 64
+    let table = mask_table(needle, masks, reverse, words)
+    let state: [u64; 4] = [0, 0, 0, 0]
+    let last = 1u64 << ((needle.len() - 1) % 64)
+    let end = if reverse { std.num.min(from, data.len() - needle.len()) + needle.len() } else { data.len() }
+    let length = if reverse { end } else { end - from }
+    for i in 0..length {
+        let at = if reverse { end - 1 - i } else { from + i }
+        let row = data[at].to_u64() * words
+        let carry: u64 = 1
+        for word in 0..words {
+            let previous = state[word]
+            state[word] = ((previous << 1) | carry) & table[row + word]
+            carry = previous >> 63
+        }
+        if state[words - 1] & last != 0 {
+            let hit = if reverse { at } else { at + 1 - needle.len() }
+            if record_match(mut scan, mut out, hit) { return }
+            if !overlap { for word in 0..words { state[word] = 0 } }
+        }
+    }
+}
+
+priv fn scan_wildcards(data_length: u64, needle_length: u64, from: u64, reverse: bool, overlap: bool, mut scan: MatchScan, mut out: [u32]) {
+    let last = data_length - needle_length
+    if !reverse && from > last { return }
+    let first = if reverse { std.num.min(from, last) } else { from }
+    let stride = if overlap { 1u64 } else { needle_length }
+    let total = (if reverse { first } else { last - first }) / stride + 1
+    let written = std.num.min(total, out.len() - 3)
+    for i in 0..written {
+        out[i + 3] = (if reverse { first - i * stride } else { first + i * stride }).to_u32()
+    }
+    scan.written = written.to_u32()
+    scan.count = (if scan.count_all { total } else { std.num.min(total, written + 1) }).to_u32()
+    if written < total {
+        scan.next = (if reverse { first - written * stride } else { first + written * stride }).to_u32()
+    }
+}
+
+@export("bl_scan_matches") pub fn export_scan_matches(data: [u8], needle: [u8], masks: [u8], from: u32, reverse: u32, overlap: u32, count_all: u32, mut out: [u32]) -> u32 {
+    if data.len() > MAX_FILE_BYTES || needle.len() == 0 || needle.len() > MAX_SEARCH_BYTES ||
+        (masks.len() != 0 && masks.len() != needle.len()) || out.len() < 3 || out.len() > MAX_BATCH_MATCHES + 3 ||
+        reverse > 1 || overlap > 1 || count_all > 1 { return 0 }
+    let exact = true
+    let wildcard = masks.len() != 0
+    for i in 0..masks.len() {
+        if masks[i] != 255 { exact = false }
+        if masks[i] != 0 { wildcard = false }
+    }
+    if !exact && needle.len() > MAX_MASKED_BYTES { return 0 }
+    let scan = MatchScan { count: 0, written: 0, next: NOT_FOUND, count_all: count_all != 0 }
+    if needle.len() <= data.len() && from.to_u64() <= data.len() {
+        if wildcard {
+            scan_wildcards(data.len(), needle.len(), from.to_u64(), reverse != 0, overlap != 0, mut scan, mut out)
+        } else if exact {
+            scan_exact(data, needle, from.to_u64(), reverse != 0, overlap != 0, mut scan, mut out)
+        } else {
+            scan_masked(data, needle, masks, from.to_u64(), reverse != 0, overlap != 0, mut scan, mut out)
+        }
+    }
+    out[0] = scan.written
+    out[1] = scan.count
+    out[2] = scan.next
+    1u32
+}
+
+// All offsets refer to the unchanged input. Adjacent zero-width insertions are valid
+// when undoing a batch deletion. Output is always a separate buffer.
+@export("bl_replace_many") pub fn export_replace_many(data: [u8], offsets: [u32], removed: u32, inserted: u32, payload: [u8], repeat: u32, mut out: [u8]) -> u32 {
+    let count = offsets.len()
+    let remove_width = removed.to_u64()
+    let insert_width = inserted.to_u64()
+    let removed_total = count * remove_width
+    let inserted_total = count * insert_width
+    if count == 0 || count > MAX_BATCH_MATCHES || repeat > 1 || data.len() > MAX_FILE_BYTES ||
+        removed_total > MAX_SEARCH_BYTES || inserted_total > MAX_SEARCH_BYTES || removed_total > data.len() ||
+        out.len() > MAX_FILE_BYTES || out.len() != data.len() - removed_total + inserted_total ||
+        payload.len() != (if repeat != 0 { insert_width } else { inserted_total }) { return 0 }
+    let read: u64 = 0
+    let written: u64 = 0
+    for i in 0..count {
+        let offset = offsets[i].to_u64()
+        if offset < read || !contains_range(data, offset, remove_width) { return 0 }
+        let gap = offset - read
+        if !contains_range(out, written, gap + insert_width) { return 0 }
+        let _ = std.slice.copy_bytes(mut out[written..written + gap], data[read..offset])
+        written += gap
+        let insert_at = if repeat != 0 { 0u64 } else { i * insert_width }
+        let _ = std.slice.copy_bytes(mut out[written..written + insert_width], payload[insert_at..insert_at + insert_width])
+        written += insert_width
+        read = offset + remove_width
+    }
+    if out.len() - written != data.len() - read { return 0 }
+    let _ = std.slice.copy_bytes(mut out[written..], data[read..])
+    1u32
+}

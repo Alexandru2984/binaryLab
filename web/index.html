@@ -42,7 +42,7 @@
       </div>
       <div class="toolbar">
         <form id="jump-form" class="tool-group"><label for="jump">Offset</label><input id="jump" spellcheck="false" placeholder="0x00000000" aria-label="Jump to offset"><button type="submit" class="button compact">Go</button></form>
-        <form id="search-form" class="tool-group search"><label for="search">Find</label><select id="search-mode" aria-label="Search type"><option value="hex">Hex</option><option value="text">Text</option></select><input id="search" spellcheck="false" placeholder="7F 45 4C 46"><button id="find-prev" type="button" class="icon-button" aria-label="Find previous" title="Find previous">↑</button><button type="submit" class="icon-button" aria-label="Find next" title="Find next">↓</button></form>
+        <form id="search-form" class="tool-group search"><label for="search">Find</label><select id="search-mode" aria-label="Search type"><option value="hex">Hex</option><option value="text">Text</option></select><input id="search" spellcheck="false" placeholder="DE AD ?? B?"><button id="find-prev" type="button" class="icon-button" aria-label="Find previous" title="Find previous">↑</button><button id="find-next" type="submit" class="icon-button" aria-label="Find next" title="Find next">↓</button><button type="button" id="find-all" class="button compact" aria-label="Find all matches" title="Find all matches" disabled>All</button></form>
         <div class="tool-group"><button id="undo" class="button compact" disabled title="Undo">↶ Undo</button><button id="redo" class="button compact" disabled title="Redo">↷ Redo</button><button id="copy" class="button compact" disabled>Copy hex</button></div>
       </div>
       <div class="work-area">
@@ -59,7 +59,7 @@
           </form>
         </section>
         <aside class="inspector" aria-label="Inspector">
-          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button><button class="tab" data-tab="analysis" aria-selected="false">Analysis</button></nav>
+          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button><button class="tab" data-tab="analysis" aria-selected="false">Analysis</button><button class="tab" data-tab="search" aria-selected="false">Search</button></nav>
           <section id="tab-value" class="tab-content">
             <div class="section-title"><h2>Data inspector</h2><select id="endian" aria-label="Byte order"><option value="little">Little endian</option><option value="big">Big endian</option></select></div>
             <p id="value-location" class="small-note"></p><dl id="values" class="value-list"></dl>
@@ -94,6 +94,29 @@
               </form>
               <div id="strings-results"></div>
               <div class="strings-pages"><button id="strings-previous" class="button compact" disabled>‹ Previous</button><span id="strings-page"></span><button id="strings-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+          </section>
+          <section id="tab-search" class="tab-content" hidden>
+            <div class="section-title"><h2>Search patterns</h2><select id="match-side" aria-label="Search file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
+            <div class="analysis-switch structure-switch" aria-label="Search view"><button type="button" class="active" data-search-view="matches" aria-pressed="true">Matches</button><button type="button" data-search-view="replace" aria-pressed="false">Replace all</button></div>
+            <div id="search-summary" class="search-summary"></div>
+            <p class="small-note">Hex wildcards: ?? matches any byte, A? and ?F match individual nibbles.</p>
+            <div id="match-panel">
+              <button type="button" id="match-scan" class="button compact primary search-wide">Scan matches</button>
+              <p id="match-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="match-results"></div>
+              <div id="match-pages" class="strings-pages" hidden><button type="button" id="match-previous" class="button compact" disabled>‹ Previous</button><span id="match-page"></span><button type="button" id="match-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="replace-panel" hidden>
+              <p class="small-note">Replacement uses non-overlapping matches in file A, from the beginning of the file.</p>
+              <form id="replace-form" class="strings-form">
+                <label for="replace-mode">Replacement</label><select id="replace-mode"><option value="hex">Hex bytes</option><option value="text">UTF-8 text</option><option value="delete">Delete matches</option></select>
+                <label for="replace-value">New bytes</label><input id="replace-value" placeholder="DE AD BE EF" spellcheck="false">
+                <button id="replace-preview" type="submit" class="button compact">Preview replacement</button>
+              </form>
+              <p id="replace-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="replace-plan"></div>
+              <button type="button" id="replace-all" class="button primary compact search-wide" disabled>Apply batch to A</button>
             </div>
           </section>
           <section id="tab-diff" class="tab-content" hidden>

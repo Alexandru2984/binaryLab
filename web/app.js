@@ -2,6 +2,8 @@ import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engi
 import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
 import { setupAlignment } from './alignment.js';
+import { setupSearch } from './search.js';
+import { parseHex, parseSearchPattern } from './patterns.js';
 
 const $ = id => document.getElementById(id);
 const worker = new Worker(new URL('./engine-worker.js', import.meta.url), { type: 'module' });
@@ -86,6 +88,23 @@ const alignment = setupAlignment({
 });
 
 
+const searchResults = setupSearch({
+    ...inspectorOptions,
+    getBusy: () => busy,
+    getPatternInput: () => ({ text: $('search').value, mode: $('search-mode').value }),
+    onHighlightChanged: () => renderRows(),
+    applyReplacement: id => action(async () => {
+        const next = await rpc('applyReplacement', { id });
+        updateMetadata(next);
+        await loadPage(false);
+        if (next.editOffset !== undefined) {
+            await selectOffset(next.editOffset, 'primary', false, next.editOffset + Math.max(0, next.editLength - 1));
+        }
+        status(next.replacedCount ? 'Replaced ' + next.replacedCount.toLocaleString('en-US') + ' matches in file A.' : 'Matching bytes already equal the replacement.');
+    })
+});
+
+
 const selectedFile = () => state[selection.side];
 const range = () => {
     const length = selectedFile()?.length ?? 0;
@@ -93,17 +112,6 @@ const range = () => {
     const end = Math.min(Math.max(selection.anchor, selection.cursor) + 1, length);
     return { start, length: Math.max(0, end - start) };
 };
-
-function parseHex(text) {
-    const clean = text.trim().replace(/\s+/g, '');
-    if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) {
-        throw new Error('Enter complete hexadecimal bytes, for example DE AD BE EF.');
-    }
-    if (clean.length / 2 > MAX_EDIT_BYTES) throw new Error('Hex input is limited to 1 MiB.');
-    const result = new Uint8Array(clean.length / 2);
-    for (let i = 0; i < result.length; i++) result[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-    return result;
-}
 
 function updateControls() {
     const open = !!state.primary;
@@ -122,6 +130,8 @@ function updateControls() {
     $('patch').disabled = !editable || mode === 'delete';
     $('apply').disabled = !editable || (mode === 'delete' && !range().length);
     alignment.updateControls();
+    $('find-prev').disabled = $('find-next').disabled = $('find-all').disabled = !open || busy;
+    searchResults.updateControls();
 }
 
 async function action(callback) {
@@ -167,6 +177,7 @@ function updateMetadata(next) {
     renderDiff();
     alignment.reset();
     analysis.reset();
+    searchResults.reset();
     updateSelection();
     updateControls();
 }
@@ -265,8 +276,9 @@ function renderRows() {
             const byte = own[i];
             const difference = !!state.comparison && (alignment.isAligned() ? alignment.isHighlighted(side, offset) : byte !== other[i]);
             const isSelected = side === selection.side && offset >= selected.start && offset < selected.start + selected.length;
+            const isMatch = byte !== undefined && searchResults.isHighlighted(side, offset);
             for (const [parent, type, text] of [[hexes, 'byte', byte === undefined ? '··' : HEX[byte]], [ascii, 'char', byte === undefined ? ' ' : byte >= 32 && byte < 127 ? String.fromCharCode(byte) : '·']]) {
-                const cell = element('span', type + (byte === undefined ? ' missing' : '') + (difference ? ' changed' : '') + (isSelected ? ' selected' : '') + (isSelected && offset === selection.cursor ? ' cursor' : ''), text);
+                const cell = element('span', type + (byte === undefined ? ' missing' : '') + (difference ? ' changed' : '') + (isMatch ? ' match' : '') + (isSelected ? ' selected' : '') + (isSelected && offset === selection.cursor ? ' cursor' : ''), text);
                 if (byte !== undefined) {
                     cell.dataset.offset = offset;
                     cell.dataset.side = side;
@@ -391,6 +403,7 @@ function showTab(tab) {
     analysis.setActive(tab === 'analysis');
     symbols.setActive(tab === 'structure');
     alignment.setActive(tab === 'diff');
+    searchResults.setActive(tab === 'search');
 }
 document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
 
@@ -504,16 +517,16 @@ async function find(reverse) {
     await action(async () => {
         const query = $('search').value;
         const mode = $('search-mode').value;
-        const needle = mode === 'hex' ? parseHex(query) : new TextEncoder().encode(query);
-        if (!needle.length || needle.length > MAX_EDIT_BYTES) throw new Error('Enter a search pattern up to 1 MiB.');
-        const side = selection.side;
-        const length = selectedFile().length;
+        const { needle, masks } = parseSearchPattern(query, mode);
+        const side = currentTab === 'search' ? searchResults.currentSide() : selection.side;
+        const length = state[side].length;
         const repeated = lastSearch && lastSearch.query === query && lastSearch.mode === mode && lastSearch.side === side;
-        const offset = repeated ? lastSearch.offset + (reverse ? -1 : 1) : range().start;
-        let hit = await rpc('find', { needle, offset, reverse, side });
+        const start = side === selection.side ? range().start : reverse ? length : 0;
+        const offset = repeated ? lastSearch.offset + (reverse ? -1 : 1) : start;
+        let hit = await rpc('find', { needle, masks, offset, reverse, side });
         let wrapped = false;
         if (hit === NOT_FOUND) {
-            hit = await rpc('find', { needle, offset: reverse ? length : 0, reverse, side });
+            hit = await rpc('find', { needle, masks, offset: reverse ? length : 0, reverse, side });
             wrapped = true;
         }
         if (hit === NOT_FOUND) { status('Pattern not found.'); return; }
@@ -524,7 +537,20 @@ async function find(reverse) {
 }
 $('search-form').onsubmit = event => { event.preventDefault(); find(false); };
 $('find-prev').onclick = () => find(true);
-$('search-mode').onchange = () => { $('search').placeholder = $('search-mode').value === 'hex' ? '7F 45 4C 46' : 'Search UTF-8 text'; };
+$('search-mode').onchange = () => {
+    $('search').placeholder = $('search-mode').value === 'hex' ? 'DE AD ?? B?' : 'Search UTF-8 text';
+    lastSearch = null;
+    searchResults.queryChanged();
+};
+$('search').addEventListener('input', () => {
+    lastSearch = null;
+    searchResults.queryChanged();
+});
+$('find-all').onclick = () => {
+    searchResults.prepare(currentTab === 'search' ? searchResults.currentSide() : selection.side);
+    showTab('search');
+    searchResults.scan();
+};
 
 $('edit-mode').onchange = updateControls;
 $('edit-form').onsubmit = event => {

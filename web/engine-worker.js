@@ -1,4 +1,4 @@
-import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
+import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, MAX_BATCH_MATCHES, NOT_FOUND } from './engine.js';
 
 const ready = BinaryEngine.load();
 let primary = null;
@@ -12,6 +12,8 @@ let report = null;
 let differences = null;
 let alignmentCache = null;
 let alignmentSerial = 0;
+let replacementPlan = null;
+let replacementSerial = 0;
 
 const historyLimit = 8 * 1024 * 1024;
 
@@ -29,12 +31,30 @@ function refresh(engine) {
 }
 
 function patchSize(patch) {
-    return patch.before.length + patch.after.length;
+    return patch.batch
+        ? patch.offsets.byteLength + patch.before.length + patch.after.length * patch.offsets.length
+        : patch.before.length + patch.after.length;
+}
+
+function invalidateComparisonsAndPlans() {
+    alignmentCache = null;
+    replacementPlan = null;
+}
+
+function rememberPatch(patch) {
+    for (const item of redo) historyBytes -= patchSize(item);
+    redo = [];
+    undo.push(patch);
+    historyBytes += patchSize(patch);
+    while (undo.length > 128 || historyBytes > historyLimit) {
+        historyBytes -= patchSize(undo.shift());
+    }
+    revision = patch.revision;
 }
 
 function apply(engine, offset, removed, bytes) {
     primary.buffer = engine.replace(primary.buffer, offset, removed, bytes);
-    alignmentCache = null;
+    invalidateComparisonsAndPlans();
 }
 
 function editPrimary(engine, offset, removed, bytes) {
@@ -47,16 +67,82 @@ function editPrimary(engine, offset, removed, bytes) {
     if (before.length === bytes.length && before.every((byte, i) => byte === bytes[i])) return metadata();
     apply(engine, offset, removed, bytes);
     const patch = { offset, before, after: bytes, previous: revision, revision: ++nextRevision };
-    for (const item of redo) historyBytes -= patchSize(item);
-    redo = [];
-    undo.push(patch);
-    historyBytes += patchSize(patch);
-    while (undo.length > 128 || historyBytes > historyLimit) {
-        historyBytes -= patchSize(undo.shift());
-    }
-    revision = patch.revision;
+    rememberPatch(patch);
     refresh(engine);
     return metadata();
+}
+
+function applyBatch(engine, patch, reverse) {
+    const delta = patch.after.length - patch.width;
+    const offsets = reverse ? Uint32Array.from(patch.offsets, (offset, i) => offset + i * delta) : patch.offsets;
+    const removed = reverse ? patch.after.length : patch.width;
+    const inserted = reverse ? patch.width : patch.after.length;
+    const candidate = engine.replaceMany(primary.buffer, offsets, removed, inserted,
+        reverse ? patch.before : patch.after, !reverse);
+    let structure;
+    let count;
+    try {
+        structure = engine.inspect(candidate);
+        count = comparison ? engine.diffCount(candidate, comparison.buffer) : null;
+    } catch (error) {
+        engine.free(candidate);
+        throw error;
+    }
+    const previous = primary.buffer;
+    primary.buffer = candidate;
+    report = structure;
+    differences = count;
+    invalidateComparisonsAndPlans();
+    engine.free(previous);
+}
+
+function planReplacement(engine, { needle, masks, replacement }) {
+    if (!primary) throw new Error('Open a primary file first.');
+    if (!(replacement instanceof Uint8Array) || replacement.length > MAX_EDIT_BYTES) throw new Error('Invalid replacement bytes.');
+    replacementPlan = null;
+    const page = engine.scanMatches(primary.buffer, needle, masks, { overlap: false, countAll: true, limit: MAX_BATCH_MATCHES });
+    const count = page.total;
+    const removed = count * needle.length;
+    const inserted = count * replacement.length;
+    const resultLength = primary.buffer.length - removed + inserted;
+    let reason = '';
+    if (!count) reason = 'No non-overlapping matches in file A.';
+    else if (count > MAX_BATCH_MATCHES) reason = 'A replacement batch is limited to 65,536 matches.';
+    else if (removed > MAX_EDIT_BYTES || inserted > MAX_EDIT_BYTES) reason = 'A batch can remove and insert up to 1 MiB each.';
+    else if (resultLength > MAX_FILE_BYTES) reason = 'The result would exceed the 64 MiB file limit.';
+    else if (masks.length === 0 && needle.length === replacement.length && needle.every((byte, i) => byte === replacement[i])) {
+        reason = 'The replacement equals the search bytes.';
+    }
+    if (!reason) {
+        if (page.offsets.length !== count) throw new Error('The engine returned an incomplete replacement plan.');
+        replacementPlan = { id: ++replacementSerial, offsets: page.offsets, width: needle.length, replacement };
+    }
+    return { id: replacementPlan?.id ?? null, count, removed, inserted, resultLength, allowed: !reason, reason };
+}
+
+function applyReplacement(engine, id) {
+    if (!primary || !replacementPlan || replacementPlan.id !== id) {
+        throw new Error('The replacement plan changed. Preview the replacement again.');
+    }
+    const { offsets, width, replacement } = replacementPlan;
+    const before = new Uint8Array(offsets.length * width);
+    const source = engine.view(primary.buffer);
+    for (let i = 0; i < offsets.length; i++) {
+        const offset = offsets[i];
+        if (offset > source.length - width || (i > 0 && offset < offsets[i - 1] + width)) {
+            throw new Error('The replacement ranges are invalid.');
+        }
+        before.set(source.subarray(offset, offset + width), i * width);
+    }
+    if (width === replacement.length && before.every((byte, i) => byte === replacement[i % width])) {
+        replacementPlan = null;
+        return { ...metadata(), replacedCount: 0 };
+    }
+    const patch = { batch: true, offset: offsets[0], offsets, width, before, after: replacement, previous: revision };
+    applyBatch(engine, patch, false);
+    patch.revision = ++nextRevision;
+    rememberPatch(patch);
+    return { ...metadata(), replacedCount: offsets.length, editOffset: patch.offset, editLength: replacement.length };
 }
 
 function alignedHunk({ id, index }) {
@@ -102,7 +188,7 @@ async function handle(engine, action, params) {
                 engine.free(comparison?.buffer);
                 comparison = entry;
             }
-            alignmentCache = null;
+            invalidateComparisonsAndPlans();
             differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
             return metadata();
         }
@@ -110,7 +196,7 @@ async function handle(engine, action, params) {
             engine.free(comparison?.buffer);
             comparison = null;
             differences = null;
-            alignmentCache = null;
+            invalidateComparisonsAndPlans();
             return metadata();
         case 'viewport': {
             const read = entry => {
@@ -142,8 +228,26 @@ async function handle(engine, action, params) {
         case 'find': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) return NOT_FOUND;
-            return engine.find(entry.buffer, params.needle, offset, params.reverse);
+            return engine.findPattern(entry.buffer, params.needle, params.masks ?? new Uint8Array(), offset, params.reverse);
         }
+        case 'matchPage': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry) throw new Error('Open a file before searching.');
+            const page = engine.scanMatches(entry.buffer, params.needle, params.masks, {
+                from: params.from, countAll: params.countAll, limit: 64
+            });
+            const width = Math.min(16, params.needle.length);
+            const previews = new Uint8Array(page.offsets.length * width);
+            const bytes = engine.view(entry.buffer);
+            for (let i = 0; i < page.offsets.length; i++) {
+                previews.set(bytes.subarray(page.offsets[i], page.offsets[i] + width), i * width);
+            }
+            return { result: { ...page, width, previews }, transfer: [page.offsets.buffer, previews.buffer] };
+        }
+        case 'replacementPlan':
+            return planReplacement(engine, params);
+        case 'applyReplacement':
+            return applyReplacement(engine, params.id);
         case 'diff':
             return primary && comparison ? engine.diffRun(primary.buffer, comparison.buffer, offset, params.reverse, params.skipCurrent) : null;
         case 'createBps': {
@@ -171,7 +275,7 @@ async function handle(engine, action, params) {
             engine.free(comparison?.buffer);
             comparison = { name, buffer, report: structure };
             differences = count;
-            alignmentCache = null;
+            invalidateComparisonsAndPlans();
             return metadata();
         }
         case 'alignment': {
@@ -203,11 +307,12 @@ async function handle(engine, action, params) {
             const patch = source.at(-1);
             if (!patch) return metadata();
             const reverse = action === 'undo';
-            apply(engine, patch.offset, (reverse ? patch.after : patch.before).length, reverse ? patch.before : patch.after);
+            if (patch.batch) applyBatch(engine, patch, reverse);
+            else apply(engine, patch.offset, (reverse ? patch.after : patch.before).length, reverse ? patch.before : patch.after);
             source.pop();
             target.push(patch);
             revision = reverse ? patch.previous : patch.revision;
-            refresh(engine);
+            if (!patch.batch) refresh(engine);
             return { ...metadata(), editOffset: patch.offset };
         }
         case 'copy': {

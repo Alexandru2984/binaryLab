@@ -8,7 +8,8 @@ A browser-based binary inspector, hex editor, and binary comparison tool. The pa
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
-- Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
+- Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards. Hex patterns support whole-byte and nibble wildcards. Find all matches with exact counts, paginated results and byte previews.
+- Preview and apply non-overlapping replacements or deletions in file A. A replacement batch is committed as one undoable edit, including variable-length replacements.
 - Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
 - Compare a second file at matching offsets, including unequal lengths. Navigate adjacent runs of differing bytes and inspect either file individually.
 - Align two binaries into insertion, deletion and replacement ranges, preview paired byte ranges, navigate each side independently, and apply selected changes from B to A using the existing undo and redo history.
@@ -18,6 +19,14 @@ A browser-based binary inspector, hex editor, and binary comparison tool. The pa
 - Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
 
 Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. The by-offset comparison uses matching byte offsets. Insertions can shift subsequent differences. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+
+## Pattern search and replacement
+
+Enter a pattern in the Find toolbar. Hex search accepts exact byte pairs and wildcard nibbles, for example `DE AD ?? B? ?F`. The two question marks match any byte, while `B?` and `?F` constrain the high or low nibble. Text search uses UTF-8. Exact patterns are limited to 1 MiB and masked patterns to 256 bytes.
+
+Use **All** in the toolbar or **Search → Matches → Scan matches** to count and list every overlapping occurrence in either file. Results are paginated in groups of 64, with previews of up to 16 bytes and direct navigation to each matching range. The hex view highlights matches on the current results page.
+
+For batch editing, select file A in the Search inspector and choose **Replace all**. Enter replacement bytes or UTF-8 text, or choose **Delete matches**. Preview the non-overlapping, left-to-right matches and resulting size, then apply the batch. Each batch supports up to 65,536 matches, with at most 1 MiB removed and 1 MiB inserted, while preserving the 64 MiB total file limit. Batch history stores the original matched bytes and offsets, and undo and redo reproduce the exact file contents. A preview becomes invalid when the underlying file changes.
 
 ## Aligned comparisons
 
@@ -72,6 +81,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/patches.blood` — checked BPS delta encoding, decoding and CRC32 verification.
 - `engine/matching.blood` — bounded shared block matching for BPS and aligned comparisons.
 - `engine/alignment.blood` — exact small-gap comparison and bounded anchor matching.
+- `engine/search.blood` — linear exact and masked scans, match paging and bounded batch byte replacement.
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
@@ -80,6 +90,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `web/symbols.js` — symbol filtering, pagination and navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
+- `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.
 - `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.
 
 There is no application server, database, upload endpoint, telemetry, or external runtime dependency. The WebAssembly module has no host imports. The build outputs static files in `dist/`.

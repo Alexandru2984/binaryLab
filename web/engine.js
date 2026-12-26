@@ -1,5 +1,7 @@
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const MAX_EDIT_BYTES = 1024 * 1024;
+export const MAX_MASKED_BYTES = 256;
+export const MAX_BATCH_MATCHES = 65536;
 export const MAX_BPS_BYTES = MAX_FILE_BYTES + 1024 * 1024;
 export const NOT_FOUND = 0xffffffff;
 
@@ -162,6 +164,77 @@ export class BinaryEngine {
             return this.exports.bl_find(buffer.ptr, buffer.length, pattern.ptr, pattern.length, from, +reverse) >>> 0;
         } finally {
             this.free(pattern);
+        }
+    }
+
+    scanMatches(buffer, needle, masks, { from = 0, reverse = false, overlap = true, countAll = false, limit = 64 } = {}) {
+        if (!(needle instanceof Uint8Array) || !(masks instanceof Uint8Array) ||
+            !needle.length || needle.length > MAX_EDIT_BYTES ||
+            (masks.length !== 0 && masks.length !== needle.length) ||
+            (masks.some(mask => mask !== 255) && needle.length > MAX_MASKED_BYTES)) {
+            throw new Error('Invalid search pattern or pattern length.');
+        }
+        if (!Number.isInteger(from) || from < 0 || from > buffer.length ||
+            !Number.isInteger(limit) || limit < 0 || limit > MAX_BATCH_MATCHES) {
+            throw new Error('Invalid match scan settings.');
+        }
+        const pattern = this.upload(needle);
+        let maskBuffer;
+        let output;
+        try {
+            maskBuffer = this.upload(masks);
+            output = this.allocate((limit + 3) * 4);
+            const ok = this.exports.bl_scan_matches(buffer.ptr, buffer.length, pattern.ptr, pattern.length,
+                maskBuffer.ptr, maskBuffer.length, from, +reverse, +overlap, +countAll, output.ptr, limit + 3);
+            if (!ok) throw new Error('The engine rejected the match scan.');
+            const view = new DataView(this.exports.memory.buffer, output.ptr, output.length);
+            const written = view.getUint32(0, true);
+            if (written > limit) throw new Error('The engine returned an invalid match page.');
+            const offsets = new Uint32Array(written);
+            for (let i = 0; i < written; i++) offsets[i] = view.getUint32((i + 3) * 4, true);
+            return { offsets, total: view.getUint32(4, true), next: view.getUint32(8, true) };
+        } finally {
+            this.free(output);
+            this.free(maskBuffer);
+            this.free(pattern);
+        }
+    }
+
+    findPattern(buffer, needle, masks, from, reverse) {
+        if (from < 0 || from > buffer.length) return NOT_FOUND;
+        if (!masks.length) return this.find(buffer, needle, from, reverse);
+        return this.scanMatches(buffer, needle, masks, { from, reverse, limit: 1 }).offsets[0] ?? NOT_FOUND;
+    }
+
+    // Return a separate candidate buffer; the caller commits it after verification.
+    replaceMany(buffer, offsets, removed, inserted, bytes, repeat) {
+        if (!(offsets instanceof Uint32Array) || !(bytes instanceof Uint8Array) ||
+            !offsets.length || offsets.length > MAX_BATCH_MATCHES ||
+            !Number.isInteger(removed) || !Number.isInteger(inserted) || removed < 0 || inserted < 0 ||
+            removed * offsets.length > MAX_EDIT_BYTES || inserted * offsets.length > MAX_EDIT_BYTES) {
+            throw new Error('The replacement batch exceeds the edit limits.');
+        }
+        const length = buffer.length - removed * offsets.length + inserted * offsets.length;
+        if (length < 0 || length > MAX_FILE_BYTES) throw new Error('The replacement result exceeds the file limit.');
+        const positions = this.allocate(offsets.byteLength);
+        let payload;
+        let output;
+        try {
+            const view = new DataView(this.exports.memory.buffer, positions.ptr, positions.length);
+            for (let i = 0; i < offsets.length; i++) view.setUint32(i * 4, offsets[i], true);
+            payload = this.upload(bytes);
+            output = this.allocate(length);
+            if (!this.exports.bl_replace_many(buffer.ptr, buffer.length, positions.ptr, offsets.length, removed, inserted,
+                payload.ptr, payload.length, +repeat, output.ptr, output.length)) {
+                throw new Error('The engine rejected the replacement batch.');
+            }
+            return output;
+        } catch (error) {
+            this.free(output);
+            throw error;
+        } finally {
+            this.free(payload);
+            this.free(positions);
         }
     }
 
