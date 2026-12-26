@@ -1,0 +1,117 @@
+export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_EDIT_BYTES = 1024 * 1024;
+export const NOT_FOUND = 0xffffffff;
+
+export class BinaryEngine {
+    constructor(instance) {
+        this.exports = instance.exports;
+        this.exports.__wasm_call_ctors();
+    }
+
+    static async load(url = new URL('./binarylab.wasm', import.meta.url)) {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('Could not load the BinaryLab engine.');
+        return new BinaryEngine((await WebAssembly.instantiate(await response.arrayBuffer(), {})).instance);
+    }
+
+    allocate(length) {
+        const ptr = this.exports.blood_alloc(Math.max(1, length), 16) >>> 0;
+        if (!ptr) throw new Error('The engine has insufficient memory.');
+        return { ptr, length };
+    }
+
+    free(buffer) {
+        if (buffer) this.exports.blood_free(buffer.ptr, Math.max(1, buffer.length));
+    }
+
+    view(buffer, offset = 0, length = buffer.length - offset) {
+        return new Uint8Array(this.exports.memory.buffer, buffer.ptr + offset, length);
+    }
+
+    read(buffer, offset = 0, length = buffer.length - offset) {
+        return this.view(buffer, offset, length).slice();
+    }
+
+    upload(bytes) {
+        const buffer = this.allocate(bytes.length);
+        this.view(buffer).set(bytes);
+        return buffer;
+    }
+
+    inspect(buffer) {
+        const out = this.allocate(1024 * 1024);
+        try {
+            const size = this.exports.bl_inspect(buffer.ptr, buffer.length, out.ptr, out.length) >>> 0;
+            if (!size || size > out.length) throw new Error('The structural report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(out, 0, size)));
+        } finally {
+            this.free(out);
+        }
+    }
+
+    uint(buffer, offset, width, little) {
+        if (offset < 0 || offset + width > buffer.length) return null;
+        return BigInt.asUintN(64, this.exports.bl_uint(buffer.ptr, buffer.length, offset, width, +little));
+    }
+
+    find(buffer, needle, from, reverse) {
+        if (!needle.length || from < 0 || from > buffer.length) return NOT_FOUND;
+        const pattern = this.upload(needle);
+        try {
+            return this.exports.bl_find(buffer.ptr, buffer.length, pattern.ptr, pattern.length, from, +reverse) >>> 0;
+        } finally {
+            this.free(pattern);
+        }
+    }
+
+    diffCount(a, b) {
+        return this.exports.bl_diff_count(a.ptr, a.length, b.ptr, b.length) >>> 0;
+    }
+
+    diffRun(a, b, from, reverse, skipCurrent) {
+        const args = [a.ptr, a.length, b.ptr, b.length];
+        if (from < 0 || from >= Math.max(a.length, b.length)) return null;
+        if (skipCurrent && reverse) {
+            const start = this.exports.bl_diff_start(...args, from) >>> 0;
+            from = (start === NOT_FOUND ? from : start) - 1;
+        } else if (skipCurrent) {
+            const end = this.exports.bl_diff_end(...args, from) >>> 0;
+            from = end === from ? from + 1 : end;
+        }
+        if (from < 0 || from >= Math.max(a.length, b.length)) return null;
+        const hit = this.exports.bl_diff_next(...args, from, +reverse) >>> 0;
+        if (hit === NOT_FOUND) return null;
+        const start = this.exports.bl_diff_start(...args, hit) >>> 0;
+        const end = this.exports.bl_diff_end(...args, hit) >>> 0;
+        return { start, end };
+    }
+
+    replace(buffer, offset, removed, bytes) {
+        const length = buffer.length - removed + bytes.length;
+        if (!Number.isInteger(offset) || !Number.isInteger(removed) || offset < 0 || removed < 0 ||
+            offset + removed > buffer.length || length > MAX_FILE_BYTES) {
+            throw new Error('The edit is outside the file or exceeds 64 MiB.');
+        }
+        const patch = this.upload(bytes);
+        let out;
+        try {
+            if (removed === bytes.length) {
+                if (!this.exports.bl_overwrite(buffer.ptr, buffer.length, offset, patch.ptr, patch.length)) {
+                    throw new Error('The engine rejected the overwrite.');
+                }
+                return buffer;
+            }
+            out = this.allocate(length);
+            if (!this.exports.bl_replace(buffer.ptr, buffer.length, offset, removed, patch.ptr, patch.length, out.ptr, out.length)) {
+                throw new Error('The engine rejected the edit.');
+            }
+            this.free(buffer);
+            return out;
+        } catch (error) {
+            this.free(out);
+            throw error;
+        } finally {
+            this.free(patch);
+        }
+    }
+}

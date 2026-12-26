@@ -1,0 +1,9 @@
+Package {
+    name: "binarylab"
+    toolchain: "0.0.23"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bl_*"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <title>BinaryLab — Binary inspector</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="BinaryLab home">
+      <span class="brand-icon" aria-hidden="true">B<span>:</span></span><span>BinaryLab</span>
+    </a>
+    <div class="top-actions">
+      <button id="open" class="button primary">Open file <kbd>Ctrl O</kbd></button>
+      <button id="compare" class="button" disabled>Compare</button>
+      <button id="export" class="button" disabled>Export</button>
+    </div>
+    <div class="top-right"><span class="local"><i></i> Local processing</span><button id="theme" class="icon-button" aria-label="Toggle color theme" title="Toggle color theme">◐</button></div>
+    <input id="file" type="file" hidden>
+    <input id="comparison-file" type="file" hidden>
+  </header>
+  <main>
+    <section id="empty" class="empty">
+      <div class="empty-inner">
+        <div class="empty-icon" aria-hidden="true">00<span>01</span><br>10<span>11</span></div>
+        <h1>Explore every byte.</h1>
+        <p>Inspect, edit and compare binary files directly in your browser.</p>
+        <button id="empty-open" class="button primary large">Open a binary file</button>
+        <p class="hint">or drop a file here &nbsp;·&nbsp; up to 64 MiB</p>
+        <div class="formats"><span>ELF32 / ELF64</span><span>PE32 / PE32+</span><span>WASM</span><span>Raw bytes</span></div>
+      </div>
+      <div class="empty-footer">Powered by Blood / WebAssembly <span>Files stay on your device.</span></div>
+    </section>
+    <section id="workspace" class="workspace" hidden>
+      <div class="filebar">
+        <div class="file-label"><span class="file-badge">A</span><div class="file-info"><strong id="file-name"></strong><small id="file-details"></small></div><span id="modified" class="modified" hidden>Modified</span></div>
+        <div id="comparison-label" class="file-label secondary" hidden><span class="file-badge b">B</span><div class="file-info"><strong id="comparison-name"></strong><small id="comparison-details"></small></div><button id="close-compare" class="icon-button" aria-label="Remove comparison" title="Remove comparison">×</button></div>
+      </div>
+      <div class="toolbar">
+        <form id="jump-form" class="tool-group"><label for="jump">Offset</label><input id="jump" spellcheck="false" placeholder="0x00000000" aria-label="Jump to offset"><button type="submit" class="button compact">Go</button></form>
+        <form id="search-form" class="tool-group search"><label for="search">Find</label><select id="search-mode" aria-label="Search type"><option value="hex">Hex</option><option value="text">Text</option></select><input id="search" spellcheck="false" placeholder="7F 45 4C 46"><button id="find-prev" type="button" class="icon-button" aria-label="Find previous" title="Find previous">↑</button><button type="submit" class="icon-button" aria-label="Find next" title="Find next">↓</button></form>
+        <div class="tool-group"><button id="undo" class="button compact" disabled title="Undo">↶ Undo</button><button id="redo" class="button compact" disabled title="Redo">↷ Redo</button><button id="copy" class="button compact" disabled>Copy hex</button></div>
+      </div>
+      <div class="work-area">
+        <section class="hex-panel" aria-label="Hex editor">
+          <div class="panel-top"><h2>Hex view</h2><span id="selection-label">No selection</span></div>
+          <div id="hex-scroll" class="hex-scroll" tabindex="0" role="application" aria-label="Hex view. Arrow keys move the selection. Shift extends it.">
+            <div id="hex-heading" class="hex-heading"></div>
+            <div id="hex-canvas" class="hex-canvas"><div id="hex-rows"></div></div>
+          </div>
+          <div class="pagebar"><button id="prev-page" class="button compact" aria-label="Previous block">‹</button><span id="page-label"></span><button id="next-page" class="button compact" aria-label="Next block">›</button><span class="page-hint">16 bytes / row</span></div>
+          <form id="edit-form" class="editbar">
+            <label for="patch">Edit bytes <span id="edit-target"></span></label>
+            <div class="edit-controls"><select id="edit-mode" aria-label="Edit operation"><option value="overwrite">Overwrite</option><option value="replace">Replace selection</option><option value="insert">Insert before</option><option value="delete">Delete selection</option></select><input id="patch" spellcheck="false" placeholder="DE AD BE EF" aria-label="Replacement hexadecimal bytes"><button id="apply" type="submit" class="button primary compact">Apply</button></div>
+          </form>
+        </section>
+        <aside class="inspector" aria-label="Inspector">
+          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button></nav>
+          <section id="tab-value" class="tab-content">
+            <div class="section-title"><h2>Data inspector</h2><select id="endian" aria-label="Byte order"><option value="little">Little endian</option><option value="big">Big endian</option></select></div>
+            <p id="value-location" class="small-note"></p><dl id="values" class="value-list"></dl>
+          </section>
+          <section id="tab-structure" class="tab-content" hidden>
+            <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
+            <div id="structure-report"></div>
+          </section>
+          <section id="tab-diff" class="tab-content" hidden>
+            <div class="section-title"><h2>Byte comparison</h2></div>
+            <div id="diff-report"></div>
+            <div class="diff-actions"><button id="prev-diff" class="button compact" disabled>↑ Previous</button><button id="next-diff" class="button compact" disabled>↓ Next</button></div>
+            <p class="small-note">Bytes are compared by offset. Insertions and deletions can shift subsequent bytes.</p>
+          </section>
+        </aside>
+      </div>
+    </section>
+  </main>
+  <footer class="statusbar"><span id="status" role="status" aria-live="polite">Ready</span><span>Blood 0.0.23 <span class="status-dot">·</span> WASM</span></footer>
+</body>
+</html>

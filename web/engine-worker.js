@@ -1,0 +1,168 @@
+import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, NOT_FOUND } from './engine.js';
+
+const ready = BinaryEngine.load();
+let primary = null;
+let comparison = null;
+let undo = [];
+let redo = [];
+let historyBytes = 0;
+let revision = 0;
+let nextRevision = 0;
+let report = null;
+let differences = null;
+
+const historyLimit = 8 * 1024 * 1024;
+
+function metadata() {
+    return {
+        primary: primary && { name: primary.name, length: primary.buffer.length },
+        comparison: comparison && { name: comparison.name, length: comparison.buffer.length, report: comparison.report },
+        report, differences, dirty: revision !== 0, canUndo: undo.length > 0, canRedo: redo.length > 0
+    };
+}
+
+function refresh(engine) {
+    report = primary ? engine.inspect(primary.buffer) : null;
+    differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
+}
+
+function patchSize(patch) {
+    return patch.before.length + patch.after.length;
+}
+
+function apply(engine, offset, removed, bytes) {
+    primary.buffer = engine.replace(primary.buffer, offset, removed, bytes);
+}
+
+async function handle(engine, action, params) {
+    const { offset, length, file, side } = params;
+    switch (action) {
+        case 'open': {
+            if (side !== 'primary' && side !== 'comparison') throw new Error('Invalid file slot.');
+            if (side === 'comparison' && !primary) throw new Error('Open a primary file first.');
+            if (!(file instanceof File) || file.size > MAX_FILE_BYTES) throw new Error('Select a file up to 64 MiB.');
+            const buffer = engine.upload(new Uint8Array(await file.arrayBuffer()));
+            let structure;
+            try {
+                structure = engine.inspect(buffer);
+            } catch (error) {
+                engine.free(buffer);
+                throw error;
+            }
+            const entry = { name: file.name, buffer, report: structure };
+            if (side === 'primary') {
+                engine.free(primary?.buffer);
+                primary = entry;
+                undo = [];
+                redo = [];
+                historyBytes = 0;
+                revision = 0;
+                nextRevision = 0;
+                report = structure;
+            } else {
+                engine.free(comparison?.buffer);
+                comparison = entry;
+            }
+            differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
+            return metadata();
+        }
+        case 'closeComparison':
+            engine.free(comparison?.buffer);
+            comparison = null;
+            differences = null;
+            return metadata();
+        case 'viewport': {
+            const read = entry => {
+                if (!entry || offset >= entry.buffer.length) return new Uint8Array();
+                return engine.read(entry.buffer, offset, Math.min(length, entry.buffer.length - offset));
+            };
+            const a = read(primary);
+            const b = read(comparison);
+            return { result: { a, b }, transfer: [a.buffer, b.buffer] };
+        }
+        case 'values': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry) return {};
+            const values = {};
+            for (const width of [1, 2, 4, 8]) {
+                values[width] = engine.uint(entry.buffer, offset, width, params.little);
+            }
+            return values;
+        }
+        case 'find': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry) return NOT_FOUND;
+            return engine.find(entry.buffer, params.needle, offset, params.reverse);
+        }
+        case 'diff':
+            return primary && comparison ? engine.diffRun(primary.buffer, comparison.buffer, offset, params.reverse, params.skipCurrent) : null;
+        case 'edit': {
+            if (!primary) throw new Error('Open a primary file first.');
+            const { bytes, removed } = params;
+            if (removed > MAX_EDIT_BYTES || bytes.length > MAX_EDIT_BYTES) throw new Error('Each edit is limited to 1 MiB.');
+            if (!Number.isInteger(offset) || !Number.isInteger(removed) || offset < 0 || removed < 0 || offset + removed > primary.buffer.length) {
+                throw new Error('The selection is outside the primary file.');
+            }
+            const before = engine.read(primary.buffer, offset, removed);
+            if (before.length === bytes.length && before.every((byte, i) => byte === bytes[i])) return metadata();
+            apply(engine, offset, removed, bytes);
+            const patch = { offset, before, after: bytes, previous: revision, revision: ++nextRevision };
+            for (const item of redo) historyBytes -= patchSize(item);
+            redo = [];
+            undo.push(patch);
+            historyBytes += patchSize(patch);
+            while (undo.length > 128 || historyBytes > historyLimit) {
+                historyBytes -= patchSize(undo.shift());
+            }
+            revision = patch.revision;
+            refresh(engine);
+            return metadata();
+        }
+        case 'undo':
+        case 'redo': {
+            const source = action === 'undo' ? undo : redo;
+            const target = action === 'undo' ? redo : undo;
+            const patch = source.at(-1);
+            if (!patch) return metadata();
+            const reverse = action === 'undo';
+            apply(engine, patch.offset, (reverse ? patch.after : patch.before).length, reverse ? patch.before : patch.after);
+            source.pop();
+            target.push(patch);
+            revision = reverse ? patch.previous : patch.revision;
+            refresh(engine);
+            return { ...metadata(), editOffset: patch.offset };
+        }
+        case 'copy': {
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry || offset < 0 || length < 0 || length > MAX_EDIT_BYTES || offset + length > entry.buffer.length) {
+                throw new Error('Select up to 1 MiB of file bytes.');
+            }
+            const bytes = engine.read(entry.buffer, offset, length);
+            return { result: bytes, transfer: [bytes.buffer] };
+        }
+        case 'export': {
+            if (!primary) throw new Error('Open a primary file first.');
+            const bytes = engine.read(primary.buffer);
+            return { result: { name: primary.name, bytes }, transfer: [bytes.buffer] };
+        }
+        default:
+            throw new Error('Unknown engine operation.');
+    }
+}
+
+let queue = Promise.resolve();
+self.addEventListener('message', ({ data }) => {
+    queue = queue.then(async () => {
+        try {
+            const engine = await ready;
+            const value = await handle(engine, data.action, data.params ?? {});
+            if (value && typeof value === 'object' && 'transfer' in value) {
+                self.postMessage({ id: data.id, ok: true, result: value.result }, value.transfer);
+            } else {
+                self.postMessage({ id: data.id, ok: true, result: value });
+            }
+        } catch (error) {
+            self.postMessage({ id: data.id, ok: false, error: error.message || 'Binary engine failure.' });
+        }
+    });
+});

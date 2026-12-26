@@ -1,0 +1,279 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct Field {
+    pub name: str
+    pub value: str
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(std.Json)
+pub struct Region {
+    pub name: str
+    pub kind: str
+    pub detail: str
+    pub offset: u64
+    pub length: u64
+    pub selectable: bool
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub format: str
+    pub summary: str
+    pub fields: Vec<Field>
+    pub regions: Vec<Region>
+    pub warnings: Vec<str>
+}
+
+priv fn number(data: [u8], offset: u64, width: u64, little: bool) -> u64 {
+    read_uint(data, offset, width, little) ?? 0u64
+}
+
+priv fn field(mut report: Report, name: str, data: [u8], offset: u64, width: u64, little: bool) {
+    if contains_range(data, offset, width) {
+        report.fields.push(Field { name: name.clone(), value: hex_value(number(data, offset, width, little), width * 2), offset: offset, length: width })
+    }
+}
+
+priv fn add_region(mut report: Report, data: [u8], name: str, kind: str, detail: str, offset: u64, size: u64, backed: bool) {
+    let valid = backed && contains_range(data, offset, size)
+    if backed && !valid && report.warnings.len() < 32 {
+        report.warnings.push("A region extends beyond the file.")
+    }
+    report.regions.push(Region {
+        name: name.clone(), kind: kind.clone(), detail: detail.clone(),
+        offset: if valid { offset } else { 0u64 },
+        length: if valid { size } else { 0u64 },
+        selectable: valid
+    })
+}
+
+priv fn table_count(mut report: Report, data: [u8], offset: u64, stride: u64, count: u64, minimum: u64) -> u64 {
+    if count == 0 { return 0 }
+    if stride < minimum || offset > data.len() {
+        report.warnings.push("Invalid table offset or entry size.")
+        return 0
+    }
+    let available = (data.len() - offset) / stride
+    if count > available { report.warnings.push("Table is truncated.") }
+    if count > 512 { report.warnings.push("Only the first 512 entries of this table are displayed.") }
+    std.num.min(std.num.min(count, available), 512u64)
+}
+
+priv fn elf(mut report: Report, data: [u8]) {
+    report.format = "ELF"
+    if data.len() < 16 { report.warnings.push("Truncated ELF identification."); return }
+    let wide = data[4] == 2
+    let little = data[5] == 1
+    if (data[4] != 1 && data[4] != 2) || (data[5] != 1 && data[5] != 2) {
+        report.warnings.push("Unsupported ELF class or byte order.")
+        return
+    }
+    report.summary = if wide { if little { "ELF64 · little endian" } else { "ELF64 · big endian" } } else { if little { "ELF32 · little endian" } else { "ELF32 · big endian" } }
+    let header = if wide { 64u64 } else { 52u64 }
+    if !contains_range(data, 0, header) { report.warnings.push("Truncated ELF header."); return }
+    let word = if wide { 8u64 } else { 4u64 }
+    let phoff_at = 24 + word
+    let shoff_at = phoff_at + word
+    let tail = shoff_at + word
+    field(mut report, "Class", data, 4, 1, little)
+    field(mut report, "Byte order", data, 5, 1, little)
+    field(mut report, "Type", data, 16, 2, little)
+    field(mut report, "Machine", data, 18, 2, little)
+    field(mut report, "Entry point", data, 24, word, little)
+    field(mut report, "Program header offset", data, phoff_at, word, little)
+    field(mut report, "Section header offset", data, shoff_at, word, little)
+    field(mut report, "Flags", data, tail, 4, little)
+    field(mut report, "Header size", data, tail + 4, 2, little)
+    field(mut report, "Program entry size", data, tail + 6, 2, little)
+    field(mut report, "Program count", data, tail + 8, 2, little)
+    field(mut report, "Section entry size", data, tail + 10, 2, little)
+    field(mut report, "Section count", data, tail + 12, 2, little)
+    field(mut report, "String table index", data, tail + 14, 2, little)
+    add_region(mut report, data, "ELF header", "Header", "", 0, header, true)
+    let phoff = number(data, phoff_at, word, little)
+    let shoff = number(data, shoff_at, word, little)
+    let phstride = number(data, tail + 6, 2, little)
+    let phnum = number(data, tail + 8, 2, little)
+    let shstride = number(data, tail + 10, 2, little)
+    let shnum = number(data, tail + 12, 2, little)
+    let strindex = number(data, tail + 14, 2, little)
+    let shminimum = if wide { 64u64 } else { 40u64 }
+    let shaddr = 8 + word
+    let shfile = shaddr + word
+    let shsize = shfile + word
+    if shoff != 0 && shstride >= shminimum && contains_range(data, shoff, shminimum) {
+        if shnum == 0 { shnum = number(data, shoff + shsize, word, little) }
+        if strindex == 65535 { strindex = number(data, shoff + shsize + word, 4, little) }
+        if phnum == 65535 { phnum = number(data, shoff + shsize + word + 4, 4, little) }
+    }
+    let programs = table_count(mut report, data, phoff, phstride, phnum, if wide { 56u64 } else { 32u64 })
+    let sections = table_count(mut report, data, shoff, shstride, shnum, shminimum)
+    if programs > 0 { add_region(mut report, data, "Program headers", "Table", "", phoff, programs * phstride, true) }
+    if sections > 0 { add_region(mut report, data, "Section headers", "Table", "", shoff, sections * shstride, true) }
+    for i in 0..programs {
+        let p = phoff + i * phstride
+        let t = number(data, p, 4, little)
+        let file_at = p + if wide { 8u64 } else { 4u64 }
+        let address = number(data, file_at + word, word, little)
+        let size = number(data, file_at + word * 3, word, little)
+        let name = "Segment ${hex_value(i, 3)}"
+        let detail = "Type ${hex_value(t, 8)} · VA ${hex_value(address, word * 2)}"
+        add_region(mut report, data, name, "Segment", detail, number(data, file_at, word, little), size, true)
+    }
+    let strings_at: u64 = 0
+    let strings_size: u64 = 0
+    if strindex > 0 && strindex < shnum && shstride >= shminimum && shoff <= data.len() && strindex < (data.len() - shoff) / shstride {
+        let s = shoff + strindex * shstride
+        let at = number(data, s + shfile, word, little)
+        let size = number(data, s + shsize, word, little)
+        if contains_range(data, at, size) { strings_at = at; strings_size = size }
+    }
+    for i in 0..sections {
+        let s = shoff + i * shstride
+        let name_index = number(data, s, 4, little)
+        let t = number(data, s + 4, 4, little)
+        let name = if name_index < strings_size { printable_name(data, strings_at + name_index, strings_size - name_index) } else { "" }
+        if name == "" { name = "Section ${hex_value(i, 3)}" }
+        let detail = "Type ${hex_value(t, 8)} · VA ${hex_value(number(data, s + shaddr, word, little), word * 2)}"
+        if t == 8 { detail.push(" · no file bytes") }
+        add_region(mut report, data, name, "Section", detail, number(data, s + shfile, word, little), number(data, s + shsize, word, little), t != 8 && t != 0)
+    }
+}
+
+priv fn pe(mut report: Report, data: [u8]) {
+    report.format = "PE"
+    report.summary = "DOS / Windows executable"
+    if !contains_range(data, 0, 64) { report.warnings.push("Truncated DOS header."); return }
+    field(mut report, "PE header offset", data, 60, 4, true)
+    add_region(mut report, data, "DOS header", "Header", "", 0, 64, true)
+    let p = number(data, 60, 4, true)
+    if !contains_range(data, p, 24) || !std.bytes.eq(data[p..p + 4], b"PE\x00\x00") {
+        report.warnings.push("Missing or truncated PE signature.")
+        return
+    }
+    field(mut report, "Machine", data, p + 4, 2, true)
+    field(mut report, "Section count", data, p + 6, 2, true)
+    field(mut report, "Timestamp", data, p + 8, 4, true)
+    field(mut report, "Optional header size", data, p + 20, 2, true)
+    field(mut report, "Characteristics", data, p + 22, 2, true)
+    add_region(mut report, data, "PE / COFF header", "Header", "", p, 24, true)
+    let opt = p + 24
+    let optsize = number(data, p + 20, 2, true)
+    if !contains_range(data, opt, optsize) { report.warnings.push("Truncated optional header."); return }
+    if optsize >= 2 {
+        let magic = number(data, opt, 2, true)
+        let wide = magic == 523
+        field(mut report, "Optional header magic", data, opt, 2, true)
+        if magic == 267 || wide {
+            report.summary = if wide { "PE32+ · Windows executable" } else { "PE32 · Windows executable" }
+            if optsize >= 70 {
+                field(mut report, "Entry point RVA", data, opt + 16, 4, true)
+                field(mut report, "Image base", data, opt + if wide { 24u64 } else { 28u64 }, if wide { 8u64 } else { 4u64 }, true)
+                field(mut report, "Section alignment", data, opt + 32, 4, true)
+                field(mut report, "File alignment", data, opt + 36, 4, true)
+                field(mut report, "Image size", data, opt + 56, 4, true)
+                field(mut report, "Headers size", data, opt + 60, 4, true)
+                field(mut report, "Subsystem", data, opt + 68, 2, true)
+            } else { report.warnings.push("Optional header is shorter than expected.") }
+        } else { report.warnings.push("Unrecognized optional header magic.") }
+        add_region(mut report, data, "Optional header", "Header", "", opt, optsize, true)
+    }
+    let table = opt + optsize
+    let count = table_count(mut report, data, table, 40, number(data, p + 6, 2, true), 40)
+    if count > 0 { add_region(mut report, data, "Section table", "Table", "", table, count * 40, true) }
+    for i in 0..count {
+        let s = table + i * 40
+        let name = printable_name(data, s, 8)
+        if name == "" { name = "Section ${hex_value(i, 3)}" }
+        let detail = "RVA ${hex_value(number(data, s + 12, 4, true), 8)} · Flags ${hex_value(number(data, s + 36, 4, true), 8)}"
+        add_region(mut report, data, name, "Section", detail, number(data, s + 20, 4, true), number(data, s + 16, 4, true), true)
+    }
+}
+
+@derive(Copy)
+priv struct Leb {
+    pub value: u64
+    pub end: u64
+}
+
+priv fn leb(data: [u8], offset: u64, end: u64) -> Option<Leb> {
+    let value: u64 = 0
+    for i in 0..5u64 {
+        let at = offset + i
+        if at >= end || at >= data.len() { return .None }
+        let byte = data[at].to_u64()
+        if i == 4 && byte > 15 { return .None }
+        value |= (byte & 127) << (i * 7)
+        if byte < 128 { return .Some(Leb { value: value, end: at + 1 }) }
+    }
+    .None
+}
+
+priv fn wasm_section_name(id: u8) -> str {
+    match id {
+        0 => "Custom", 1 => "Type", 2 => "Import", 3 => "Function", 4 => "Table",
+        5 => "Memory", 6 => "Global", 7 => "Export", 8 => "Start", 9 => "Element",
+        10 => "Code", 11 => "Data", 12 => "Data count", 13 => "Tag", _ => "Unknown"
+    }
+}
+
+priv fn wasm(mut report: Report, data: [u8]) {
+    report.format = "WASM"
+    report.summary = "WebAssembly binary"
+    if data.len() < 8 { report.warnings.push("Truncated WebAssembly header."); return }
+    field(mut report, "Version", data, 4, 4, true)
+    add_region(mut report, data, "Module header", "Header", "", 0, 8, true)
+    if number(data, 4, 4, true) != 1 { report.warnings.push("Only core WebAssembly version 1 sections are supported."); return }
+    let offset: u64 = 8
+    let count: u64 = 0
+    while offset < data.len() && count < 512 {
+        let id = data[offset]
+        match leb(data, offset + 1, data.len()) {
+            .None => { report.warnings.push("Invalid section length encoding."); return }
+            .Some(size) => {
+                if !contains_range(data, size.end, size.value) { report.warnings.push("Truncated WebAssembly section."); return }
+                let end = size.end + size.value
+                let name = wasm_section_name(id)
+                let detail = "Section ID ${hex_value(id.to_u64(), 2)}"
+                if id == 0 {
+                    match leb(data, size.end, end) {
+                        .Some(custom) => {
+                            if custom.value <= end - custom.end {
+                                name = "Custom: ${printable_name(data, custom.end, custom.value)}"
+                            } else { report.warnings.push("Truncated custom section name.") }
+                        }
+                        .None => { report.warnings.push("Invalid custom section name length.") }
+                    }
+                }
+                add_region(mut report, data, name, "Section", detail, offset, end - offset, true)
+                offset = end
+                count += 1
+            }
+        }
+    }
+    if offset < data.len() { report.warnings.push("Only the first 512 sections are displayed.") }
+}
+
+pub fn inspect(data: [u8]) -> Report {
+    let report = Report { format: "Raw", summary: "Unrecognized binary structure", fields: [], regions: [], warnings: [] }
+    if data.len() >= 4 && std.bytes.eq(data[..4], b"\x7fELF") {
+        elf(mut report, data)
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x00asm") {
+        wasm(mut report, data)
+    } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
+        pe(mut report, data)
+    }
+    report
+}
+
+@export("bl_inspect") pub fn export_inspect(data: [u8], mut out: [u8]) -> u32 {
+    let report = inspect(data)
+    let encoded = std.json.encode(report)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

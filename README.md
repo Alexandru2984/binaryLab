@@ -1,1 +1,55 @@
-# binaryLab
+# BinaryLab
+
+A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits and difference detection execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
+
+## Features
+
+- Open any file up to 64 MiB, navigate offsets in hexadecimal or decimal, select ranges, and copy bytes as hexadecimal.
+- Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, and core WebAssembly v1 headers and section envelopes. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
+- Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
+- Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
+- Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
+- Compare a second file at matching offsets, including unequal lengths. Navigate adjacent runs of differing bytes and inspect either file individually.
+- Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
+
+Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison is positional; an insertion can shift all following comparisons. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+
+## Build locally
+
+Requires [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), wasm-ld (tested with LLVM 21), Bash, and Node.js 24 for tests. The Blood compiler is pre-alpha, so the exact version is pinned.
+
+Install the official Blood release into `.toolchain/blood/` (or put `blood` on PATH). The Linux x86_64 archive SHA-256 is `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`. Verify the archive before extraction. On Ubuntu, LLVM's `lld-21` package can be installed using the system package manager, or downloaded with `apt download lld-21` and extracted into `.toolchain/lld/` using `dpkg-deb -x` to avoid changing system packages.
+
+```sh
+npm ci
+npm run build
+npm test
+npx playwright install chromium
+npm run test:browser
+python3 -m http.server 8080 --bind 127.0.0.1 --directory dist
+```
+
+Open http://127.0.0.1:8080. The browser test starts its own temporary server by default; set `BINARYLAB_TEST_URL` to verify a deployed instance.
+
+Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd+S exports. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z undo and redo outside text fields. Use arrow keys, Page Up/Down, Home/End, and Shift for byte selection in the hex view.
+
+## Architecture
+
+- `engine/core.blood` — bounded byte operations and WebAssembly exports.
+- `engine/formats.blood` — structural decoding and JSON reports.
+- `web/engine.js` — typed WebAssembly memory and ABI adapter.
+- `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
+- `web/app.js` — browser interactions, virtual rendering and presentation.
+- `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.
+
+There is no application server, database, upload endpoint, telemetry, or external runtime dependency. The WebAssembly module has no host imports. The build outputs static files in `dist/`.
+
+## Deployment
+
+The production configuration at `deploy/nginx/binary.micutu.com.conf` serves the static build behind the existing Cloudflare Tunnel using a dedicated origin certificate. The wildcard tunnel routes HTTPS to local Nginx and the ACME challenge to the existing HTTP webroot. The application does not require a separate service or listening port.
+
+Publish a verified build under `/var/www/binarylab/releases/<revision>/` and atomically update `/var/www/binarylab/current` to that directory. Nginx serves the current symlink and sets a restrictive Content Security Policy. Verify `nginx -t` before activating configuration changes. Roll back by pointing the symlink at the previous verified release.
+
+```sh
+BINARYLAB_TEST_URL=https://binary.micutu.com npm run test:browser
+```
