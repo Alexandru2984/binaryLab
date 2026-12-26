@@ -48,7 +48,7 @@ There is no application server, database, upload endpoint, telemetry, or externa
 
 The production configuration at `deploy/nginx/binary.micutu.com.conf` serves the static build behind the existing Cloudflare Tunnel using a dedicated origin certificate. The wildcard tunnel routes HTTPS to local Nginx and the ACME challenge to the existing HTTP webroot. The application does not require a separate service or listening port.
 
-Publish a verified build under `/var/www/binarylab/releases/<revision>/` and atomically update `/var/www/binarylab/current` to that directory. Nginx serves the current symlink and sets a restrictive Content Security Policy. Verify `nginx -t` before activating configuration changes. Roll back by pointing the symlink at the previous verified release.
+Publish a verified build under `/var/www/binarylab/releases/<revision>/` and atomically update `/var/www/binarylab/current` to that directory. Nginx serves the current symlink and sets a restrictive Content Security Policy and `Cache-Control: public, no-cache, no-transform` to prevent edge script injection. Verify `nginx -t` before activating configuration changes. Roll back by pointing the symlink at the previous verified release.
 
 ```sh
 BINARYLAB_TEST_URL=https://binary.micutu.com npm run test:browser
