@@ -1,0 +1,317 @@
+namespace binarylab
+
+pub const MAX_BPS_BYTES: u64 = MAX_FILE_BYTES + 1048576
+
+priv const BPS_OK: u32 = 0
+priv const BPS_HEADER: u32 = 1
+priv const BPS_LIMIT: u32 = 2
+priv const BPS_CHECKSUM: u32 = 3
+priv const BPS_SOURCE: u32 = 4
+priv const BPS_COMMAND: u32 = 5
+priv const BPS_TARGET: u32 = 6
+priv const BPS_OUTPUT: u32 = 7
+
+@derive(Copy)
+priv struct BpsHeader {
+    pub source_size: u64
+    pub target_size: u64
+    pub source_end: u64
+    pub target_end: u64
+    pub metadata_start: u64
+    pub commands: u64
+    pub footer: u64
+}
+
+// Five encoded bytes cover every supported size, command and relative offset.
+priv fn bps_number(data: [u8], mut cursor: u64, end: u64) -> Option<u64> {
+    let value: u64 = 0
+    let place: u64 = 1
+    for _i in 0..5u64 {
+        if cursor >= end { return .None }
+        let byte = data[cursor].to_u64()
+        cursor += 1
+        value += (byte & 127) * place
+        if byte & 128 != 0 { return .Some(value) }
+        place *= 128
+        value += place
+    }
+    .None
+}
+
+priv fn bps_header(patch: [u8]) -> Option<BpsHeader> {
+    if patch.len() < 19 || !std.bytes.eq(patch[..4], b"BPS1") { return .None }
+    let footer = patch.len() - 12
+    let cursor: u64 = 4
+    let source_size = match bps_number(patch, mut cursor, footer) {
+        .Some(value) => value, .None => return .None
+    }
+    let source_end = cursor
+    let target_size = match bps_number(patch, mut cursor, footer) {
+        .Some(value) => value, .None => return .None
+    }
+    let target_end = cursor
+    let metadata_size = match bps_number(patch, mut cursor, footer) {
+        .Some(value) => value, .None => return .None
+    }
+    if metadata_size > footer - cursor { return .None }
+    .Some(BpsHeader {
+        source_size: source_size, target_size: target_size,
+        source_end: source_end, target_end: target_end, metadata_start: cursor,
+        commands: cursor + metadata_size, footer: footer
+    })
+}
+
+priv fn bps_checks(patch: [u8], header: BpsHeader) -> u32 {
+    if patch.len() > MAX_BPS_BYTES || header.source_size > MAX_FILE_BYTES || header.target_size > MAX_FILE_BYTES { return BPS_LIMIT }
+    let recorded = read_uint(patch, header.footer + 8, 4, true) ?? 0u64
+    if std.hash.crc32(patch[..header.footer + 8]).to_u64() != recorded { return BPS_CHECKSUM }
+    BPS_OK
+}
+
+@export("bl_bps_info") pub fn export_bps_info(patch: [u8], mut sizes: [u32]) -> u32 {
+    if sizes.len() != 2 { return BPS_OUTPUT }
+    if patch.len() > MAX_BPS_BYTES { return BPS_LIMIT }
+    let header = match bps_header(patch) { .Some(value) => value, .None => return BPS_HEADER }
+    let status = bps_checks(patch, header)
+    if status != BPS_OK { return status }
+    sizes[0] = header.source_size.to_u32()
+    sizes[1] = header.target_size.to_u32()
+    BPS_OK
+}
+
+priv fn relative_position(current: u64, encoded: u64, limit: u64) -> Option<u64> {
+    let magnitude = encoded >> 1
+    if current > limit { return .None }
+    if encoded & 1 != 0 {
+        if magnitude > current { return .None }
+        return .Some(current - magnitude)
+    }
+    if magnitude > limit - current { return .None }
+    .Some(current + magnitude)
+}
+
+@export("bl_bps_apply") pub fn export_bps_apply(source: [u8], patch: [u8], mut out: [u8]) -> u32 {
+    if patch.len() > MAX_BPS_BYTES { return BPS_LIMIT }
+    let header = match bps_header(patch) { .Some(value) => value, .None => return BPS_HEADER }
+    let status = bps_checks(patch, header)
+    if status != BPS_OK { return status }
+    if source.len() != header.source_size { return BPS_SOURCE }
+    let source_crc = read_uint(patch, header.footer, 4, true) ?? 0u64
+    if std.hash.crc32(source).to_u64() != source_crc { return BPS_SOURCE }
+    if out.len() != header.target_size { return BPS_OUTPUT }
+
+    let cursor = header.commands
+    let written: u64 = 0
+    let source_relative: u64 = 0
+    let target_relative: u64 = 0
+    while cursor < header.footer {
+        let action = match bps_number(patch, mut cursor, header.footer) {
+            .Some(value) => value, .None => return BPS_COMMAND
+        }
+        let length = (action >> 2) + 1
+        if length > out.len() - written { return BPS_COMMAND }
+        match action & 3 {
+            0 => {
+                if !contains_range(source, written, length) { return BPS_COMMAND }
+                let _ = std.slice.copy_bytes(mut out[written..written + length], source[written..written + length])
+            }
+            1 => {
+                if length > header.footer - cursor { return BPS_COMMAND }
+                let _ = std.slice.copy_bytes(mut out[written..written + length], patch[cursor..cursor + length])
+                cursor += length
+            }
+            2 => {
+                let delta = match bps_number(patch, mut cursor, header.footer) {
+                    .Some(value) => value, .None => return BPS_COMMAND
+                }
+                let at = match relative_position(source_relative, delta, source.len()) {
+                    .Some(value) => value, .None => return BPS_COMMAND
+                }
+                if !contains_range(source, at, length) { return BPS_COMMAND }
+                let _ = std.slice.copy_bytes(mut out[written..written + length], source[at..at + length])
+                source_relative = at + length
+            }
+            _ => {
+                let delta = match bps_number(patch, mut cursor, header.footer) {
+                    .Some(value) => value, .None => return BPS_COMMAND
+                }
+                let at = match relative_position(target_relative, delta, written) {
+                    .Some(value) => value, .None => return BPS_COMMAND
+                }
+                if at >= written { return BPS_COMMAND }
+                // A target copy can overlap its destination, reading bytes as they are written.
+                for i in 0..length { out[written + i] = out[at + i] }
+                target_relative = at + length
+            }
+        }
+        written += length
+    }
+    if written != out.len() { return BPS_COMMAND }
+    let target_crc = read_uint(patch, header.footer + 4, 4, true) ?? 0u64
+    if std.hash.crc32(out).to_u64() != target_crc { return BPS_TARGET }
+    BPS_OK
+}
+
+priv fn put_bytes(mut out: [u8], mut cursor: u64, data: [u8]) -> bool {
+    if !contains_range(out, cursor, data.len()) { return false }
+    let _ = std.slice.copy_bytes(mut out[cursor..cursor + data.len()], data)
+    cursor += data.len()
+    true
+}
+
+priv fn put_number(mut out: [u8], mut cursor: u64, number: u64) -> bool {
+    let value = number
+    loop {
+        if cursor >= out.len() { return false }
+        let low = (value & 127).to_u8()
+        value >>= 7
+        out[cursor] = if value == 0 { low | 128 } else { low }
+        cursor += 1
+        if value == 0 { return true }
+        value -= 1
+    }
+    false
+}
+
+priv fn put_u32(mut out: [u8], mut cursor: u64, value: u32) -> bool {
+    if !contains_range(out, cursor, 4) { return false }
+    for i in 0..4u64 { out[cursor + i] = ((value >> (i * 8).to_u32()) & 255).to_u8() }
+    cursor += 4
+    true
+}
+
+priv fn put_action(mut out: [u8], mut cursor: u64, kind: u64, length: u64) -> bool {
+    if length == 0 { return false }
+    put_number(mut out, mut cursor, ((length - 1) << 2) | kind)
+}
+
+priv fn put_literal(mut out: [u8], mut cursor: u64, data: [u8]) -> bool {
+    if data.len() == 0 { return true }
+    put_action(mut out, mut cursor, 1, data.len()) && put_bytes(mut out, mut cursor, data)
+}
+
+priv const MATCH_BYTES: u64 = 16
+priv const MAX_INDEX_SLOTS: u64 = 1048576
+
+priv fn block_slot(data: [u8], at: u64, slots: u64) -> u64 {
+    let first = std.bytes.load_u64_le(data, at)
+    let second = std.bytes.load_u64_le(data, at + 8)
+    let key = first ^ std.u64.wrapping_mul(second, 0x9E3779B97F4A7C15u64)
+    let mixed = std.u64.wrapping_mul(key ^ (key >> 33), 0xFF51AFD7ED558CCDu64)
+    (mixed ^ (mixed >> 33)) & (slots - 1)
+}
+
+priv fn source_index(source: [u8]) -> Vec<u32> {
+    let slots: u64 = 16
+    while slots < source.len() / 8 && slots < MAX_INDEX_SLOTS { slots *= 2 }
+    let table = Vec.with_capacity<u32>(slots)
+    for _i in 0..slots { table.push(0u32) }
+    let at: u64 = 0
+    while contains_range(source, at, MATCH_BYTES) {
+        let slot = block_slot(source, at, slots)
+        let previous = table[slot]
+        // Keep the first occurrence of identical sampled blocks, especially repeated padding.
+        if previous == 0 || !std.bytes.eq(source[previous.to_u64() - 1..previous.to_u64() - 1 + MATCH_BYTES], source[at..at + MATCH_BYTES]) {
+            table[slot] = (at + 1).to_u32()
+        }
+        at += MATCH_BYTES
+    }
+    table
+}
+
+priv fn indexed_match(source: [u8], target: [u8], offset: u64, index: [u32]) -> Option<u64> {
+    let candidate = index[block_slot(target, offset, index.len())]
+    if candidate == 0 { return .None }
+    let at = candidate.to_u64() - 1
+    if !std.bytes.eq(source[at..at + MATCH_BYTES], target[offset..offset + MATCH_BYTES]) { return .None }
+    .Some(at)
+}
+
+priv fn put_relative(mut out: [u8], mut cursor: u64, current: u64, at: u64) -> bool {
+    let encoded = if at >= current { (at - current) << 1 } else { ((current - at) << 1) | 1 }
+    put_number(mut out, mut cursor, encoded)
+}
+
+@export("bl_bps_create") pub fn export_bps_create(source: [u8], target: [u8], mut out: [u8]) -> u32 {
+    if source.len() > MAX_FILE_BYTES || target.len() > MAX_FILE_BYTES { return 0 }
+    let cursor: u64 = 0
+    if !put_bytes(mut out, mut cursor, b"BPS1") ||
+        !put_number(mut out, mut cursor, source.len()) ||
+        !put_number(mut out, mut cursor, target.len()) ||
+        !put_number(mut out, mut cursor, 0) { return 0 }
+
+    // A shifted common suffix keeps insertions and deletions near the start compact.
+    let suffix: u64 = 0
+    if source.len() != target.len() {
+        let common = std.num.min(source.len(), target.len())
+        while suffix < common && source[source.len() - 1 - suffix] == target[target.len() - 1 - suffix] { suffix += 1 }
+        if suffix < 16 { suffix = 0 }
+    }
+    let body_end = target.len() - suffix
+    let literal_start: u64 = 0
+    let offset: u64 = 0
+    let source_relative: u64 = 0
+    let target_relative: u64 = 0
+    let index: Vec<u32> = []
+    while offset < body_end {
+        let start = offset
+        while offset < body_end && offset < source.len() && source[offset] == target[offset] { offset += 1 }
+        let matched = offset - start
+        // Short unchanged runs belong in the surrounding literal to avoid command overhead.
+        if matched >= 8 {
+            if !put_literal(mut out, mut cursor, target[literal_start..start]) ||
+                !put_action(mut out, mut cursor, 0, matched) { return 0 }
+            literal_start = offset
+            continue
+        }
+        if matched > 0 { continue }
+
+        // TargetCopy compresses long runs of a byte already present in the target.
+        if offset > 0 && target[offset] == target[offset - 1] {
+            let end = offset
+            while end < body_end && target[end] == target[offset - 1] { end += 1 }
+            let length = end - offset
+            if length >= MATCH_BYTES {
+                let at = offset - 1
+                if !put_literal(mut out, mut cursor, target[literal_start..offset]) ||
+                    !put_action(mut out, mut cursor, 3, length) ||
+                    !put_relative(mut out, mut cursor, target_relative, at) { return 0 }
+                target_relative = at + length
+                offset = end
+                literal_start = offset
+                continue
+            }
+        }
+
+        // Sample source blocks into a bounded index only when positional matching fails.
+        if body_end - offset >= MATCH_BYTES && source.len() >= MATCH_BYTES {
+            if index.len() == 0 { index = source_index(source) }
+            match indexed_match(source, target, offset, index) {
+                .Some(at) => {
+                    let length = MATCH_BYTES
+                    let limit = std.num.min(source.len() - at, body_end - offset)
+                    while length < limit && source[at + length] == target[offset + length] { length += 1 }
+                    if !put_literal(mut out, mut cursor, target[literal_start..offset]) ||
+                        !put_action(mut out, mut cursor, 2, length) ||
+                        !put_relative(mut out, mut cursor, source_relative, at) { return 0 }
+                    source_relative = at + length
+                    offset += length
+                    literal_start = offset
+                    continue
+                }
+                .None => {}
+            }
+        }
+        offset += 1
+    }
+    if !put_literal(mut out, mut cursor, target[literal_start..body_end]) { return 0 }
+    if suffix > 0 {
+        if !put_action(mut out, mut cursor, 2, suffix) ||
+            !put_relative(mut out, mut cursor, source_relative, source.len() - suffix) { return 0 }
+    }
+    if !put_u32(mut out, mut cursor, std.hash.crc32(source)) ||
+        !put_u32(mut out, mut cursor, std.hash.crc32(target)) { return 0 }
+    let checksum = std.hash.crc32(out[..cursor])
+    if !put_u32(mut out, mut cursor, checksum) { return 0 }
+    cursor.to_u32()
+}

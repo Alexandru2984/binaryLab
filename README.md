@@ -5,16 +5,25 @@ A browser-based binary inspector, hex editor, and positional comparison tool. Th
 ## Features
 
 - Open any file up to 64 MiB, navigate offsets in hexadecimal or decimal, select ranges, and copy bytes as hexadecimal.
-- Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, and core WebAssembly v1 headers and section envelopes. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
+- Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
 - Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
 - Compare a second file at matching offsets, including unequal lengths. Navigate adjacent runs of differing bytes and inspect either file individually.
+- Generate and apply [BPS binary patches](https://github.com/Alcaro/Flips/blob/master/bps_spec.md) between files. The generator uses matching byte runs, a bounded source block index and repeated target bytes. The decoder supports all four standard BPS actions and verifies source, target and patch CRC32 checksums.
 - Analyze either file using byte frequencies, Shannon entropy, clickable entropy blocks, printable ASCII and zero-byte ratios, and a SHA-256 fingerprint calculated locally using Web Crypto.
 - Extract printable ASCII strings, including ASCII-range characters encoded as UTF-16LE or UTF-16BE at aligned or unaligned offsets. Filter by a case-sensitive substring, set the minimum character count, and navigate directly to the full matching byte range. Results are paginated in groups of 64 with bounded 160-character previews.
 - Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
 
 Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison uses matching offsets. Insertions can shift subsequent comparisons. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+
+## Binary patches
+
+Open both files and select the Compare panel. Choose **A → B** or **B → A** and use **Download BPS patch** to generate a patch from the current source bytes to the current target bytes.
+
+To apply a patch, open its exact source as file A and select **Apply BPS to A**. After source, patch and target verification, BinaryLab opens the patched output as file B. You can compare the result and download it with **Export B**. An unsuccessful application preserves both loaded files.
+
+Source and target files are limited to 64 MiB each, and imported BPS patches to 65 MiB. The engine supports optional BPS metadata and validates transfer ranges and declared lengths before copying bytes. When opened in the hex editor, a BPS file exposes its header, metadata, encoded action stream and CRC32 footer.
 
 ## Build locally
 
@@ -40,6 +49,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/core.blood` — bounded byte operations and WebAssembly exports.
 - `engine/formats.blood` — structural decoding and JSON reports.
 - `engine/analysis.blood` — bounded byte histograms and string extraction.
+- `engine/patches.blood` — checked BPS delta encoding, decoding and CRC32 verification.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
 - `web/app.js` — browser interactions, virtual rendering and presentation.

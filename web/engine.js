@@ -1,5 +1,6 @@
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const MAX_EDIT_BYTES = 1024 * 1024;
+export const MAX_BPS_BYTES = MAX_FILE_BYTES + 1024 * 1024;
 export const NOT_FOUND = 0xffffffff;
 
 function entropy(counts, length) {
@@ -12,6 +13,20 @@ function entropy(counts, length) {
         }
     }
     return result;
+}
+
+function checkBpsStatus(status) {
+    if (status === 0) return;
+    const messages = {
+        1: 'Invalid or truncated BPS header.',
+        2: 'BPS patches may be up to 65 MiB, with source and target files up to 64 MiB.',
+        3: 'BPS patch CRC32 verification failed.',
+        4: 'The source file size or CRC32 does not match the BPS patch.',
+        5: 'Malformed BPS action or out-of-bounds copy.',
+        6: 'The patched result failed its target CRC32 verification.',
+        7: 'The BPS engine rejected the output buffer.'
+    };
+    throw new Error(messages[status] ?? 'The BPS engine rejected the patch.');
 }
 
 export class BinaryEngine {
@@ -151,6 +166,44 @@ export class BinaryEngine {
         const start = this.exports.bl_diff_start(...args, hit) >>> 0;
         const end = this.exports.bl_diff_end(...args, hit) >>> 0;
         return { start, end };
+    }
+
+    createBps(source, target) {
+        if (source.length > MAX_FILE_BYTES || target.length > MAX_FILE_BYTES) {
+            throw new Error('BPS source and target files are limited to 64 MiB.');
+        }
+        // The minimum match lengths leave room for every command and the footer.
+        const output = this.allocate(target.length + 64);
+        try {
+            const size = this.exports.bl_bps_create(source.ptr, source.length, target.ptr, target.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('Could not generate the BPS patch.');
+            return this.read(output, 0, size);
+        } finally {
+            this.free(output);
+        }
+    }
+
+    applyBps(source, bytes) {
+        if (bytes.length > MAX_BPS_BYTES) throw new Error('BPS patches are limited to 65 MiB.');
+        const patch = this.upload(bytes);
+        let sizes;
+        let output;
+        try {
+            sizes = this.allocate(8);
+            checkBpsStatus(this.exports.bl_bps_info(patch.ptr, patch.length, sizes.ptr, 2));
+            const view = new Uint32Array(this.exports.memory.buffer, sizes.ptr, 2);
+            const [sourceSize, targetSize] = view;
+            if (sourceSize !== source.length) checkBpsStatus(4);
+            output = this.allocate(targetSize);
+            checkBpsStatus(this.exports.bl_bps_apply(source.ptr, source.length, patch.ptr, patch.length, output.ptr, output.length));
+            return output;
+        } catch (error) {
+            this.free(output);
+            throw error;
+        } finally {
+            this.free(sizes);
+            this.free(patch);
+        }
     }
 
     replace(buffer, offset, removed, bytes) {

@@ -31,7 +31,7 @@
         <p>Inspect, edit and compare binary files directly in your browser.</p>
         <button id="empty-open" class="button primary large">Open a binary file</button>
         <p class="hint">or drop a file here &nbsp;·&nbsp; up to 64 MiB</p>
-        <div class="formats"><span>ELF32 / ELF64</span><span>PE32 / PE32+</span><span>WASM</span><span>Raw bytes</span></div>
+        <div class="formats"><span>ELF32 / ELF64</span><span>PE32 / PE32+</span><span>WASM</span><span>BPS</span><span>Raw bytes</span></div>
       </div>
       <div class="empty-footer">Powered by Blood / WebAssembly <span>Files stay on your device.</span></div>
     </section>
@@ -89,6 +89,19 @@
             <div id="diff-report"></div>
             <div class="diff-actions"><button id="prev-diff" class="button compact" disabled>↑ Previous</button><button id="next-diff" class="button compact" disabled>↓ Next</button></div>
             <p class="small-note">Bytes are compared by offset. Insertions and deletions can shift subsequent bytes.</p>
+            <h3 class="subheading">Binary patch (BPS)</h3>
+            <div class="patch-direction">
+              <label for="bps-direction">Source → target</label>
+              <select id="bps-direction"><option value="forward">A → B</option><option value="reverse">B → A</option></select>
+            </div>
+            <button type="button" id="create-bps" class="button compact" disabled>Download BPS patch</button>
+            <p class="small-note">Apply a BPS patch to the current bytes of file A. The verified result opens as file B, replacing any existing comparison.</p>
+            <div class="diff-actions patch-actions">
+              <button type="button" id="apply-bps" class="button compact primary" disabled>Apply BPS to A</button>
+              <button type="button" id="export-b" class="button compact" disabled>Export B</button>
+            </div>
+            <input id="bps-file" type="file" accept=".bps" hidden>
+
           </section>
         </aside>
       </div>

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
@@ -26,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, inspection, comparison, analysis, download and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, inspection, comparison, analysis, BPS patches, download and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -53,7 +54,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.getByRole('button', { name: 'Find next' }).click();
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00000190'));
     await page.locator('#patch').fill('CA FE');
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('Edit applied'));
     assert.equal(await cell.textContent(), 'CA');
     await page.getByRole('button', { name: 'Undo' }).click();
@@ -70,7 +71,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('Difference 0x00000190'));
     assert.ok((await cell.getAttribute('class')).includes('changed'));
 
-    const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export' }).click()]);
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Export', exact: true }).click()]);
     const actual = await readFile(await download.path());
     const expected = Buffer.from(fixture);
     expected.set([0xca, 0xfe], 400);
@@ -81,7 +82,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.locator('#comparison-label').waitFor({ state: 'hidden' });
     await page.locator('#edit-mode').selectOption('insert');
     await page.locator('#patch').fill('AB');
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('file-details').textContent.includes('513 B'));
     await page.getByRole('button', { name: 'Undo' }).click();
     await page.waitForFunction(() => document.getElementById('file-details').textContent.includes('512 B'));
@@ -111,7 +112,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.getByRole('button', { name: 'Find next' }).click();
     await page.waitForFunction(() => document.getElementById('status').textContent.includes('Found at 0x00010004'));
     await page.locator('#edit-mode').selectOption('delete');
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('file-details').textContent.includes('65,543 B'));
     await page.getByRole('button', { name: 'Undo' }).click();
     await page.waitForFunction(() => document.getElementById('file-details').textContent.includes('65,552 B'));
@@ -119,7 +120,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.locator('#file-name').getByText('empty.bin', { exact: true }).waitFor();
     await page.locator('#edit-mode').selectOption('insert');
     await page.locator('#patch').fill('AA');
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
     await page.locator('.byte[data-side="primary"][data-offset="0"]').getByText('AA').waitFor();
     page.once('dialog', dialog => dialog.accept());
     const sample = Buffer.alloc(8192, 255);
@@ -169,7 +170,7 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
     await page.locator('#jump-form').getByRole('button', { name: 'Go' }).click();
     await page.locator('#edit-mode').selectOption('overwrite');
     await page.locator('#patch').fill('58');
-    await page.getByRole('button', { name: 'Apply' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
     const changed = Buffer.from(sample);
     changed[16] = 88;
     await page.locator('#analysis-sha256').getByText(createHash('sha256').update(changed).digest('hex'), { exact: true }).waitFor();
@@ -182,6 +183,60 @@ test('browser end-to-end editing, inspection, comparison, analysis, download and
         await page.setViewportSize({ width: 1440, height: 900 });
         await page.screenshot({ path: process.env.BINARYLAB_ANALYSIS_SCREENSHOT, fullPage: true });
     }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const target = Buffer.concat([sample.subarray(0, 123), Buffer.from([1, 2, 3]), sample.subarray(123)]);
+    await page.locator('#comparison-file').setInputFiles({ name: 'target.bin', mimeType: 'application/octet-stream', buffer: target });
+    await page.locator('#comparison-name').getByText('target.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Compare', exact: true }).last().click();
+    async function downloadFile(selector) {
+        const [file] = await Promise.all([page.waitForEvent('download'), page.locator(selector).click()]);
+        return { name: file.suggestedFilename(), bytes: await readFile(await file.path()) };
+    }
+    const forwardPatch = await downloadFile('#create-bps');
+    assert.equal(forwardPatch.name, 'target.bin.bps');
+    assert.equal(forwardPatch.bytes.subarray(0, 4).toString(), 'BPS1');
+    assert.equal(forwardPatch.bytes.readUInt32LE(forwardPatch.bytes.length - 12), crc32(sample));
+    assert.equal(forwardPatch.bytes.readUInt32LE(forwardPatch.bytes.length - 8), crc32(target));
+    await page.locator('#bps-direction').selectOption('reverse');
+    const reversePatch = await downloadFile('#create-bps');
+    assert.equal(reversePatch.name, 'analysis.bin.bps');
+    assert.equal(reversePatch.bytes.readUInt32LE(reversePatch.bytes.length - 12), crc32(target));
+    assert.equal(reversePatch.bytes.readUInt32LE(reversePatch.bytes.length - 8), crc32(sample));
+
+    const corrupted = Buffer.from(forwardPatch.bytes);
+    corrupted[corrupted.length - 1] ^= 0x80;
+    await page.locator('#bps-file').setInputFiles({ name: 'corrupted.bps', mimeType: 'application/octet-stream', buffer: corrupted });
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('patch CRC32 verification failed'));
+    assert.equal(await page.locator('#comparison-name').textContent(), 'target.bin');
+    await page.locator('#bps-file').setInputFiles({ name: 'forward.bps', mimeType: 'application/octet-stream', buffer: forwardPatch.bytes });
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('BPS patch verified'));
+    assert.equal(await page.locator('#comparison-name').textContent(), 'analysis.patched.bin');
+    assert.deepEqual((await downloadFile('#export-b')).bytes, target);
+    assert.deepEqual((await downloadFile('#export')).bytes, sample);
+
+    await page.locator('#bps-file').setInputFiles({ name: 'reverse.bps', mimeType: 'application/octet-stream', buffer: reversePatch.bytes });
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('source file size or CRC32'));
+    assert.equal(await page.locator('#comparison-name').textContent(), 'analysis.patched.bin');
+
+    await page.locator('#file').setInputFiles({ name: 'target.bin', mimeType: 'application/octet-stream', buffer: target });
+    await page.locator('#file-name').getByText('target.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Compare', exact: true }).last().click();
+    await page.locator('#bps-file').setInputFiles({ name: 'reverse.bps', mimeType: 'application/octet-stream', buffer: reversePatch.bytes });
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('BPS patch verified'));
+    assert.equal(await page.locator('#comparison-name').textContent(), 'target.patched.bin');
+    assert.deepEqual((await downloadFile('#export-b')).bytes, sample);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.locator('#apply-bps').waitFor();
+    if (process.env.BINARYLAB_PATCH_SCREENSHOT) {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.locator('#create-bps').scrollIntoViewIfNeeded();
+        await page.screenshot({ path: process.env.BINARYLAB_PATCH_SCREENSHOT, fullPage: true });
+    }
+    await page.locator('#file').setInputFiles({ name: 'forward.bps', mimeType: 'application/octet-stream', buffer: forwardPatch.bytes });
+    await page.locator('#file-name').getByText('forward.bps', { exact: true }).waitFor();
+    await page.locator('#structure-report').getByText('BPS1 · Binary patch', { exact: true }).waitFor();
+    await page.locator('#structure-report').getByText('Source CRC32', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });

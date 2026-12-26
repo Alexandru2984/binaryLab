@@ -1,4 +1,4 @@
-import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, NOT_FOUND } from './engine.js';
+import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
 
 const ready = BinaryEngine.load();
 let primary = null;
@@ -102,6 +102,33 @@ async function handle(engine, action, params) {
         }
         case 'diff':
             return primary && comparison ? engine.diffRun(primary.buffer, comparison.buffer, offset, params.reverse, params.skipCurrent) : null;
+        case 'createBps': {
+            if (!primary || !comparison) throw new Error('Open both files to generate a patch.');
+            const source = params.reverse ? comparison : primary;
+            const target = params.reverse ? primary : comparison;
+            const bytes = engine.createBps(source.buffer, target.buffer);
+            return { result: { name: target.name + '.bps', bytes }, transfer: [bytes.buffer] };
+        }
+        case 'applyBps': {
+            if (!primary) throw new Error('Open the source file first.');
+            if (!(file instanceof File) || file.size > MAX_BPS_BYTES) throw new Error('Select a BPS patch up to 65 MiB.');
+            const buffer = engine.applyBps(primary.buffer, new Uint8Array(await file.arrayBuffer()));
+            let structure;
+            let count;
+            try {
+                structure = engine.inspect(buffer);
+                count = engine.diffCount(primary.buffer, buffer);
+            } catch (error) {
+                engine.free(buffer);
+                throw error;
+            }
+            const dot = primary.name.lastIndexOf('.');
+            const name = dot > 0 ? primary.name.slice(0, dot) + '.patched' + primary.name.slice(dot) : primary.name + '.patched';
+            engine.free(comparison?.buffer);
+            comparison = { name, buffer, report: structure };
+            differences = count;
+            return metadata();
+        }
         case 'edit': {
             if (!primary) throw new Error('Open a primary file first.');
             const { bytes, removed } = params;
@@ -147,9 +174,10 @@ async function handle(engine, action, params) {
             return { result: bytes, transfer: [bytes.buffer] };
         }
         case 'export': {
-            if (!primary) throw new Error('Open a primary file first.');
-            const bytes = engine.read(primary.buffer);
-            return { result: { name: primary.name, bytes }, transfer: [bytes.buffer] };
+            const entry = side === 'comparison' ? comparison : primary;
+            if (!entry) throw new Error('Open a file before exporting it.');
+            const bytes = engine.read(entry.buffer);
+            return { result: { name: entry.name, bytes }, transfer: [bytes.buffer] };
         }
         default:
             throw new Error('Unknown engine operation.');

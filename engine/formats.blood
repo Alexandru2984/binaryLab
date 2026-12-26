@@ -257,12 +257,51 @@ priv fn wasm(mut report: Report, data: [u8]) {
     if offset < data.len() { report.warnings.push("Only the first 512 sections are displayed.") }
 }
 
+priv fn bps(mut report: Report, data: [u8]) {
+    report.format = "BPS"
+    report.summary = "BPS1 · Binary patch"
+    let header = match bps_header(data) {
+        .Some(value) => value,
+        .None => {
+            report.warnings.push("Invalid or truncated BPS header.")
+            return
+        }
+    }
+    let metadata_size = header.commands - header.metadata_start
+    report.fields.push(Field {
+        name: "Source size", value: "${header.source_size} B", offset: 4, length: header.source_end - 4
+    })
+    report.fields.push(Field {
+        name: "Target size", value: "${header.target_size} B", offset: header.source_end, length: header.target_end - header.source_end
+    })
+    report.fields.push(Field {
+        name: "Metadata size", value: "${metadata_size} B", offset: header.target_end, length: header.metadata_start - header.target_end
+    })
+    field(mut report, "Source CRC32", data, header.footer, 4, true)
+    field(mut report, "Target CRC32", data, header.footer + 4, 4, true)
+    field(mut report, "Patch CRC32", data, header.footer + 8, 4, true)
+    add_region(mut report, data, "BPS header", "Header", "", 0, header.metadata_start, true)
+    if metadata_size > 0 {
+        add_region(mut report, data, "Metadata", "Data", "", header.metadata_start, metadata_size, true)
+    }
+    add_region(mut report, data, "Action stream", "Data", "Encoded patch commands", header.commands, header.footer - header.commands, true)
+    add_region(mut report, data, "Checksums", "Footer", "Source, target and patch CRC32", header.footer, 12, true)
+    let status = bps_checks(data, header)
+    if status == BPS_LIMIT {
+        report.warnings.push("The declared file sizes exceed BinaryLab's patch limits.")
+    } else if status == BPS_CHECKSUM {
+        report.warnings.push("Patch CRC32 mismatch.")
+    }
+}
+
 pub fn inspect(data: [u8]) -> Report {
     let report = Report { format: "Raw", summary: "Unrecognized binary structure", fields: [], regions: [], warnings: [] }
     if data.len() >= 4 && std.bytes.eq(data[..4], b"\x7fELF") {
         elf(mut report, data)
     } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x00asm") {
         wasm(mut report, data)
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"BPS1") {
+        bps(mut report, data)
     } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
         pe(mut report, data)
     }

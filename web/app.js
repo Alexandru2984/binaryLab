@@ -1,4 +1,4 @@
-import { MAX_FILE_BYTES, MAX_EDIT_BYTES, NOT_FOUND } from './engine.js';
+import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
 import { setupAnalysis } from './analysis.js';
 
 const $ = id => document.getElementById(id);
@@ -94,6 +94,8 @@ function updateControls() {
     $('redo').disabled = !state.canRedo || busy;
     $('copy').disabled = !range().length || busy;
     $('prev-diff').disabled = $('next-diff').disabled = !state.differences || busy;
+    $('create-bps').disabled = $('export-b').disabled = $('bps-direction').disabled = !state.comparison || busy;
+    $('apply-bps').disabled = !open || busy;
     const editable = open && selection.side === 'primary' && !busy;
     $('edit-mode').disabled = !editable;
     const mode = $('edit-mode').value;
@@ -535,8 +537,7 @@ $('copy').onclick = () => action(async () => {
     await navigator.clipboard.writeText(Array.from(bytes, byte => HEX[byte]).join(' '));
     status('Copied ' + bytesLabel(bytes.length) + ' as hex.');
 });
-$('export').onclick = () => action(async () => {
-    const { name, bytes } = await rpc('export');
+function downloadBytes(name, bytes) {
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -546,7 +547,35 @@ $('export').onclick = () => action(async () => {
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
     status('Exported ' + name + ' · ' + bytesLabel(bytes.length));
+}
+
+function exportFile(side) {
+    return action(async () => {
+        const { name, bytes } = await rpc('export', { side });
+        downloadBytes(name, bytes);
+    });
+}
+$('export').onclick = () => exportFile('primary');
+$('export-b').onclick = () => exportFile('comparison');
+$('create-bps').onclick = () => action(async () => {
+    status('Generating BPS patch…');
+    const { name, bytes } = await rpc('createBps', { reverse: $('bps-direction').value === 'reverse' });
+    downloadBytes(name, bytes);
 });
+$('apply-bps').onclick = () => $('bps-file').click();
+$('bps-file').onchange = event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > MAX_BPS_BYTES) { status('BPS patches are limited to 65 MiB.', true); return; }
+    action(async () => {
+        status('Verifying and applying ' + file.name + '…');
+        updateMetadata(await rpc('applyBps', { file }));
+        await loadPage(false);
+        showTab('diff');
+        status('BPS patch verified. Result opened as file B.');
+    });
+};
 
 document.addEventListener('keydown', event => {
     if (!(event.ctrlKey || event.metaKey)) return;

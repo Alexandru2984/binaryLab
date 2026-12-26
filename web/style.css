@@ -177,3 +177,8 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .strings-pages { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 12px; }
 #strings-page { color: var(--muted); font: 11px var(--mono); text-align: center; }
 #analysis-status.error { color: var(--danger); }
+.patch-direction { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 10px 0; }
+.patch-direction label { color: var(--muted); font-size: 12px; }
+.patch-direction select { font-size: 12px; min-width: 88px; }
+#create-bps { width: 100%; }
+.patch-actions { margin-top: 8px; flex-wrap: wrap; }
