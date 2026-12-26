@@ -1,6 +1,6 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and positional comparison tool. The parsing, byte search, numeric reads, edits, difference detection, string extraction, byte histograms and symbol table decoding execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers; all file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms and symbol table decoding execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
@@ -11,12 +11,21 @@ A browser-based binary inspector, hex editor, and positional comparison tool. Th
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards.
 - Overwrite, insert, replace or delete bytes in file A. Undo and redo retain up to 128 edits and 8 MiB of patch data. Each edit is limited to 1 MiB. Export the entire modified file as a local download.
 - Compare a second file at matching offsets, including unequal lengths. Navigate adjacent runs of differing bytes and inspect either file individually.
+- Align two binaries into insertion, deletion and replacement ranges, preview paired byte ranges, navigate each side independently, and apply selected changes from B to A using the existing undo and redo history.
 - Generate and apply [BPS binary patches](https://github.com/Alcaro/Flips/blob/master/bps_spec.md) between files. The generator uses matching byte runs, a bounded source block index and repeated target bytes. The decoder supports all four standard BPS actions and verifies source, target and patch CRC32 checksums.
 - Analyze either file using byte frequencies, Shannon entropy, clickable entropy blocks, printable ASCII and zero-byte ratios, and a SHA-256 fingerprint calculated locally using Web Crypto.
 - Extract printable ASCII strings, including ASCII-range characters encoded as UTF-16LE or UTF-16BE at aligned or unaligned offsets. Filter by a case-sensitive substring, set the minimum character count, and navigate directly to the full matching byte range. Results are paginated in groups of 64 with bounded 160-character previews.
 - Keyboard navigation, dark/light themes, drag and drop, and a paged, virtualized hex view.
 
-Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. Comparison uses matching offsets. Insertions can shift subsequent comparisons. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+Structural inspection is intentionally bounded to the first 512 entries per table and does not perform executable loading or semantic validation. The by-offset comparison uses matching byte offsets. Insertions can shift subsequent differences. The entropy map uses at most 128 blocks, sized in multiples of 4 KiB, and uses the actual byte count for the final partial block. Entropy is measured in bits per byte, with a range of 0–8 for nonempty files. SHA-256 requires HTTPS or localhost. File contents are held in memory and disappear when the page is closed. Export a copy before leaving an edited file.
+
+## Aligned comparisons
+
+Open two files and select **Compare → Aligned changes**. The Blood engine aligns equal byte runs using a bounded longest-common-subsequence pass for small gaps and block matching for larger shifts. Each change includes separate file offsets and lengths for A and B. Selecting a change highlights those ranges in the hex view and shows up to 32 bytes from each side. The hex view continues to display actual file offsets.
+
+Use **Apply change to A** to replace the selected range in A with its corresponding bytes from B. Each applied change can be undone or redone. The existing 1 MiB individual-edit limit and 64 MiB total file limit apply to these operations. The comparison recalculates after each edit, and outdated selections are rejected by the worker.
+
+Alignment reports are limited to 4,096 changes, with bounded computation for anchor searches and exact gap refinement. If the scan or change limit is reached, the remaining ranges are grouped in the final change. Nearby or ambiguous differences can also share a range. Every reported change sequence reproduces the exact target bytes when applied in descending source-offset order.
 
 ## Linkage inspection
 
@@ -61,6 +70,8 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/formats.blood` — structural decoding and JSON reports.
 - `engine/analysis.blood` — bounded byte histograms and string extraction.
 - `engine/patches.blood` — checked BPS delta encoding, decoding and CRC32 verification.
+- `engine/matching.blood` — bounded shared block matching for BPS and aligned comparisons.
+- `engine/alignment.blood` — exact small-gap comparison and bounded anchor matching.
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
@@ -68,6 +79,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `web/app.js` — browser interactions, virtual rendering and presentation.
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `web/symbols.js` — symbol filtering, pagination and navigation.
+- `web/alignment.js` — aligned change previews, navigation and selective application.
 - `tests/` — tests against the compiled WebAssembly and browser end-to-end workflows.
 
 There is no application server, database, upload endpoint, telemetry, or external runtime dependency. The WebAssembly module has no host imports. The build outputs static files in `dist/`.

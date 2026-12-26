@@ -165,6 +165,17 @@ export class BinaryEngine {
         }
     }
 
+    align(a, b) {
+        const output = this.allocate(1024 * 1024);
+        try {
+            const size = this.exports.bl_align(a.ptr, a.length, b.ptr, b.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The aligned comparison exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+        }
+    }
+
     diffCount(a, b) {
         return this.exports.bl_diff_count(a.ptr, a.length, b.ptr, b.length) >>> 0;
     }

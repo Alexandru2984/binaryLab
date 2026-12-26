@@ -1,6 +1,7 @@
 import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engine.js';
 import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
+import { setupAlignment } from './alignment.js';
 
 const $ = id => document.getElementById(id);
 const worker = new Worker(new URL('./engine-worker.js', import.meta.url), { type: 'module' });
@@ -68,6 +69,22 @@ const inspectorOptions = {
 };
 const analysis = setupAnalysis(inspectorOptions);
 const symbols = setupSymbols(inspectorOptions);
+const alignment = setupAlignment({
+    ...inspectorOptions,
+    getBusy: () => busy,
+    applyChange: (id, index) => action(async () => {
+        const next = await rpc('applyAlignedChange', { id, index });
+        updateMetadata(next);
+        await loadPage(false);
+        await selectOffset(next.editOffset, 'primary', false, next.editOffset + Math.max(0, next.editLength - 1));
+        status('Aligned change applied to file A.');
+    }),
+    onHighlightChanged: () => {
+        $('hex-view-title').textContent = alignment.isAligned() ? 'Hex view · file offsets' : 'Hex view';
+        renderRows();
+    }
+});
+
 
 const selectedFile = () => state[selection.side];
 const range = () => {
@@ -104,6 +121,7 @@ function updateControls() {
     const mode = $('edit-mode').value;
     $('patch').disabled = !editable || mode === 'delete';
     $('apply').disabled = !editable || (mode === 'delete' && !range().length);
+    alignment.updateControls();
 }
 
 async function action(callback) {
@@ -147,6 +165,7 @@ function updateMetadata(next) {
     renderStructure();
     symbols.reset();
     renderDiff();
+    alignment.reset();
     analysis.reset();
     updateSelection();
     updateControls();
@@ -244,7 +263,7 @@ function renderRows() {
         for (let i = rowIndex * 16; i < rowIndex * 16 + 16; i++) {
             const offset = page * PAGE_SIZE + i;
             const byte = own[i];
-            const difference = !!state.comparison && byte !== other[i];
+            const difference = !!state.comparison && (alignment.isAligned() ? alignment.isHighlighted(side, offset) : byte !== other[i]);
             const isSelected = side === selection.side && offset >= selected.start && offset < selected.start + selected.length;
             for (const [parent, type, text] of [[hexes, 'byte', byte === undefined ? '··' : HEX[byte]], [ascii, 'char', byte === undefined ? ' ' : byte >= 32 && byte < 127 ? String.fromCharCode(byte) : '·']]) {
                 const cell = element('span', type + (byte === undefined ? ' missing' : '') + (difference ? ' changed' : '') + (isSelected ? ' selected' : '') + (isSelected && offset === selection.cursor ? ' cursor' : ''), text);
@@ -371,6 +390,7 @@ function showTab(tab) {
     if (tab === 'value') renderValues();
     analysis.setActive(tab === 'analysis');
     symbols.setActive(tab === 'structure');
+    alignment.setActive(tab === 'diff');
 }
 document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
 

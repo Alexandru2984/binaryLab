@@ -47,7 +47,7 @@
       </div>
       <div class="work-area">
         <section class="hex-panel" aria-label="Hex editor">
-          <div class="panel-top"><h2>Hex view</h2><span id="selection-label">No selection</span></div>
+          <div class="panel-top"><h2 id="hex-view-title">Hex view</h2><span id="selection-label">No selection</span></div>
           <div id="hex-scroll" class="hex-scroll" tabindex="0" role="application" aria-label="Hex view. Arrow keys move the selection. Shift extends it.">
             <div id="hex-heading" class="hex-heading"></div>
             <div id="hex-canvas" class="hex-canvas"><div id="hex-rows"></div></div>
@@ -98,9 +98,28 @@
           </section>
           <section id="tab-diff" class="tab-content" hidden>
             <div class="section-title"><h2>Byte comparison</h2></div>
-            <div id="diff-report"></div>
-            <div class="diff-actions"><button id="prev-diff" class="button compact" disabled>↑ Previous</button><button id="next-diff" class="button compact" disabled>↓ Next</button></div>
-            <p class="small-note">Bytes are compared by offset. Insertions and deletions can shift subsequent bytes.</p>
+            <div class="analysis-switch compare-switch" aria-label="Comparison view"><button type="button" class="active" data-compare-view="offset" aria-pressed="true">By offset</button><button type="button" data-compare-view="aligned" aria-pressed="false">Aligned changes</button></div>
+            <div id="offset-comparison">
+              <div id="diff-report"></div>
+              <div class="diff-actions"><button id="prev-diff" class="button compact" disabled>↑ Previous</button><button id="next-diff" class="button compact" disabled>↓ Next</button></div>
+              <p class="small-note">Bytes are compared by offset. Insertions and deletions can shift subsequent bytes.</p>
+            </div>
+            <div id="aligned-comparison" hidden>
+              <p id="alignment-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="alignment-summary"></div>
+              <div id="alignment-detail" class="alignment-detail" hidden>
+                <h3 id="alignment-selection-title" class="subheading"></h3>
+                <div class="alignment-preview">
+                  <div class="alignment-preview-side"><div class="alignment-range"><span class="file-badge">A</span><span id="alignment-a-range"></span></div><code id="alignment-a-preview"></code><button type="button" id="alignment-jump-a" class="button compact">Go to A</button></div>
+                  <div class="alignment-preview-side"><div class="alignment-range"><span class="file-badge b">B</span><span id="alignment-b-range"></span></div><code id="alignment-b-preview"></code><button type="button" id="alignment-jump-b" class="button compact">Go to B</button></div>
+                </div>
+                <button type="button" id="alignment-apply" class="button primary compact">Apply change to A</button>
+                <p id="alignment-edit-note" class="small-note" hidden></p>
+              </div>
+              <div class="alignment-list" id="alignment-list"></div>
+              <div id="alignment-pages" class="strings-pages" hidden><button type="button" id="alignment-previous" class="button compact" disabled>‹ Previous</button><span id="alignment-page"></span><button type="button" id="alignment-next" class="button compact" disabled>Next ›</button></div>
+              <p class="small-note">Ranges use each file's own offsets. Nearby or ambiguous differences may be grouped.</p>
+            </div>
             <h3 class="subheading">Binary patch (BPS)</h3>
             <div class="patch-direction">
               <label for="bps-direction">Source → target</label>

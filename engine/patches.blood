@@ -190,43 +190,6 @@ priv fn put_literal(mut out: [u8], mut cursor: u64, data: [u8]) -> bool {
     put_action(mut out, mut cursor, 1, data.len()) && put_bytes(mut out, mut cursor, data)
 }
 
-priv const MATCH_BYTES: u64 = 16
-priv const MAX_INDEX_SLOTS: u64 = 1048576
-
-priv fn block_slot(data: [u8], at: u64, slots: u64) -> u64 {
-    let first = std.bytes.load_u64_le(data, at)
-    let second = std.bytes.load_u64_le(data, at + 8)
-    let key = first ^ std.u64.wrapping_mul(second, 0x9E3779B97F4A7C15u64)
-    let mixed = std.u64.wrapping_mul(key ^ (key >> 33), 0xFF51AFD7ED558CCDu64)
-    (mixed ^ (mixed >> 33)) & (slots - 1)
-}
-
-priv fn source_index(source: [u8]) -> Vec<u32> {
-    let slots: u64 = 16
-    while slots < source.len() / 8 && slots < MAX_INDEX_SLOTS { slots *= 2 }
-    let table = Vec.with_capacity<u32>(slots)
-    for _i in 0..slots { table.push(0u32) }
-    let at: u64 = 0
-    while contains_range(source, at, MATCH_BYTES) {
-        let slot = block_slot(source, at, slots)
-        let previous = table[slot]
-        // Keep the first occurrence of identical sampled blocks, especially repeated padding.
-        if previous == 0 || !std.bytes.eq(source[previous.to_u64() - 1..previous.to_u64() - 1 + MATCH_BYTES], source[at..at + MATCH_BYTES]) {
-            table[slot] = (at + 1).to_u32()
-        }
-        at += MATCH_BYTES
-    }
-    table
-}
-
-priv fn indexed_match(source: [u8], target: [u8], offset: u64, index: [u32]) -> Option<u64> {
-    let candidate = index[block_slot(target, offset, index.len())]
-    if candidate == 0 { return .None }
-    let at = candidate.to_u64() - 1
-    if !std.bytes.eq(source[at..at + MATCH_BYTES], target[offset..offset + MATCH_BYTES]) { return .None }
-    .Some(at)
-}
-
 priv fn put_relative(mut out: [u8], mut cursor: u64, current: u64, at: u64) -> bool {
     let encoded = if at >= current { (at - current) << 1 } else { ((current - at) << 1) | 1 }
     put_number(mut out, mut cursor, encoded)

@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, inspection, comparison, analysis, symbols, BPS patches, download and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, inspection, aligned comparison, analysis, symbols, BPS patches, download and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -316,6 +316,118 @@ test('browser end-to-end editing, inspection, comparison, analysis, symbols, BPS
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('.symbol-name').getByText('symbol-139', { exact: true }).waitFor();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const alignSource = Buffer.from(Array.from({ length: 128 }, (_, i) => i));
+    const alignTarget = Buffer.concat([
+        alignSource.subarray(0, 12), Buffer.from([200, 201, 202]),
+        alignSource.subarray(12, 50), Buffer.from([203, 204]),
+        alignSource.subarray(53, 90), alignSource.subarray(95)
+    ]);
+    await page.locator('#file').setInputFiles({ name: 'aligned-source.bin', mimeType: 'application/octet-stream', buffer: alignSource });
+    await page.locator('#file-name').getByText('aligned-source.bin', { exact: true }).waitFor();
+    await page.locator('#comparison-file').setInputFiles({ name: 'aligned-target.bin', mimeType: 'application/octet-stream', buffer: alignTarget });
+    await page.locator('#comparison-name').getByText('aligned-target.bin', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Aligned changes', exact: true }).click();
+    async function waitChanges(count) {
+        await page.locator('.alignment-total').getByText(String(count), { exact: true }).waitFor();
+    }
+    await waitChanges(3);
+    await page.locator('#alignment-b-preview').getByText('C8 C9 CA', { exact: true }).waitFor();
+    assert.equal(await page.locator('#alignment-jump-a').isDisabled(), true);
+    assert.ok((await page.locator('.byte[data-side="comparison"][data-offset="12"]').getAttribute('class')).includes('changed'));
+    assert.ok(!(await page.locator('.byte[data-side="primary"][data-offset="12"]').getAttribute('class')).includes('changed'));
+    await page.locator('#alignment-jump-b').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x0000000C'));
+
+    await page.locator('[data-change-index="1"]').click();
+    await page.locator('#alignment-a-preview').getByText('32 33 34', { exact: true }).waitFor();
+    await page.locator('#alignment-b-preview').getByText('CB CC', { exact: true }).waitFor();
+    await page.locator('#alignment-jump-a').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00000032'));
+    await page.locator('#alignment-jump-b').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x00000035'));
+    await page.getByRole('button', { name: 'By offset', exact: true }).click();
+    await page.locator('#diff-report').getByText(/Different offsets/).waitFor();
+    await page.getByRole('button', { name: 'Aligned changes', exact: true }).click();
+    await page.locator('#alignment-b-preview').getByText('CB CC', { exact: true }).waitFor();
+    if (process.env.BINARYLAB_ALIGNMENT_SCREENSHOT) {
+        await page.screenshot({ path: process.env.BINARYLAB_ALIGNMENT_SCREENSHOT, fullPage: true });
+    }
+
+    await page.locator('[data-change-index="0"]').click();
+    await page.locator('#alignment-apply').click();
+    await waitChanges(2);
+    assert.deepEqual((await downloadFile('#export')).bytes,
+        Buffer.concat([alignSource.subarray(0, 12), Buffer.from([200, 201, 202]), alignSource.subarray(12)]));
+    await page.getByRole('button', { name: 'Undo' }).click();
+    await waitChanges(3);
+    await page.getByRole('button', { name: 'Redo' }).click();
+    await waitChanges(2);
+    await page.locator('#alignment-apply').click();
+    await waitChanges(1);
+    await page.locator('#alignment-apply').click();
+    await waitChanges(0);
+    await page.locator('#alignment-summary').getByText('Files are identical.', { exact: true }).waitFor();
+    assert.deepEqual((await downloadFile('#export')).bytes, alignTarget);
+    assert.deepEqual((await downloadFile('#export-b')).bytes, alignTarget);
+
+    page.once('dialog', dialog => dialog.accept());
+    const manySource = Buffer.from(Array.from({ length: 17 * 65 }, (_, i) => i % 251));
+    const manyTarget = Buffer.from(manySource);
+    for (let i = 0; i < manyTarget.length; i += 17) manyTarget[i] ^= 0xff;
+    await page.locator('#file').setInputFiles({ name: 'many-source.bin', mimeType: 'application/octet-stream', buffer: manySource });
+    await page.locator('#file-name').getByText('many-source.bin', { exact: true }).waitFor();
+    await page.locator('#comparison-file').setInputFiles({ name: 'many-target.bin', mimeType: 'application/octet-stream', buffer: manyTarget });
+    await page.locator('#comparison-name').getByText('many-target.bin', { exact: true }).waitFor();
+    await waitChanges(65);
+    await page.locator('#alignment-next').click();
+    await page.locator('[data-change-index="32"]').waitFor();
+    await page.locator('#alignment-next').click();
+    await page.locator('[data-change-index="64"]').waitFor();
+    assert.equal(await page.locator('#alignment-next').isDisabled(), true);
+    await page.locator('#alignment-previous').click();
+    await page.locator('[data-change-index="32"]').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+    await page.locator('#file').setInputFiles({ name: 'empty-source.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(0) });
+    await page.locator('#file-name').getByText('empty-source.bin', { exact: true }).waitFor();
+    const largeChange = Buffer.alloc(1024 * 1024 + 1, 0xab);
+    await page.locator('#comparison-file').setInputFiles({ name: 'large-change.bin', mimeType: 'application/octet-stream', buffer: largeChange });
+    await page.locator('#comparison-name').getByText('large-change.bin', { exact: true }).waitFor();
+    await waitChanges(1);
+    await page.locator('#alignment-edit-note').getByText('This change exceeds the 1 MiB edit limit.').waitFor();
+    assert.equal(await page.locator('#alignment-apply').isDisabled(), true);
+
+    // The worker must reject stale change IDs independently of the interface.
+    const rejected = await page.evaluate(async () => {
+        const worker = new Worker(new URL('./engine-worker.js', location.href), { type: 'module' });
+        let id = 0;
+        function request(action, params = {}) {
+            return new Promise(resolve => {
+                const expected = ++id;
+                const listener = ({ data }) => {
+                    if (data.id !== expected) return;
+                    worker.removeEventListener('message', listener);
+                    resolve(data);
+                };
+                worker.addEventListener('message', listener);
+                worker.postMessage({ id: expected, action, params });
+            });
+        }
+        try {
+            await request('open', { side: 'primary', file: new File([Uint8Array.of(1, 2, 3)], 'a.bin') });
+            await request('open', { side: 'comparison', file: new File([Uint8Array.of(1, 9, 2, 3)], 'b.bin') });
+            const snapshot = await request('alignment');
+            await request('edit', { offset: 0, removed: 1, bytes: Uint8Array.of(4) });
+            const stale = await request('applyAlignedChange', { id: snapshot.result.id, index: 0 });
+            const updated = await request('alignment');
+            await request('open', { side: 'comparison', file: new File([Uint8Array.of(4, 2, 3)], 'new-b.bin') });
+            const stalePreview = await request('alignmentPreview', { id: updated.result.id, index: 0 });
+            return !stale.ok && stale.error.includes('comparison changed') && !stalePreview.ok && stalePreview.error.includes('comparison changed');
+        } finally { worker.terminate(); }
+    });
+    assert.equal(rejected, true);
     assert.deepEqual(errors, []);
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });
