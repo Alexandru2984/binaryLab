@@ -2,7 +2,7 @@ import { NOT_FOUND } from './engine.js';
 
 const categories = ['', 'Import', 'Export', 'Symbol'];
 
-export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel, codeView, addressView, relocationView, dynamicView }) {
+export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel, codeView, addressView, relocationView, dynamicView, resourceView }) {
     const $ = id => document.getElementById(id);
     const form = $('symbols-form');
     const status = $('symbols-status');
@@ -104,6 +104,7 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         addressView.reset();
         relocationView.reset();
         dynamicView.reset();
+        resourceView.reset();
         generation++;
         pages = [0];
         next = NOT_FOUND;
@@ -123,6 +124,7 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         addressView.setActive(active && mode === 'addresses');
         relocationView.setActive(active && mode === 'relocations');
         dynamicView.setActive(active && mode === 'dynamic');
+        resourceView.setActive(active && mode === 'resources');
         if (active) refresh();
     }
 
@@ -140,12 +142,14 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         $('structure-addresses').hidden = mode !== 'addresses';
         $('structure-relocations').hidden = mode !== 'relocations';
         $('structure-dynamic').hidden = mode !== 'dynamic';
+        $('structure-resources').hidden = mode !== 'resources';
         generation++;
         loading = false;
         codeView.setActive(active && mode === 'code');
         addressView.setActive(active && mode === 'addresses');
         relocationView.setActive(active && mode === 'relocations');
         dynamicView.setActive(active && mode === 'dynamic');
+        resourceView.setActive(active && mode === 'resources');
         refresh();
     }
 

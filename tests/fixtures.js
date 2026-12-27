@@ -534,3 +534,130 @@ export function elfDynamicFixture(wide = true, little = true, { hash = 'gnu', ma
     reloc(0x1900, 0x1a80, 7, 1, 0);
     return { bytes, word, header, stride, base, dynamicLength, entries, write, va };
 }
+
+function versionBlock(key, value = Buffer.alloc(0), kind = 0, children = []) {
+    const prefix = Buffer.concat([Buffer.alloc(6), Buffer.from(key + '\0', 'utf16le')]);
+    const align = bytes => Buffer.concat([bytes, Buffer.alloc((4 - bytes.length % 4) % 4)]);
+    let result = Buffer.concat([align(prefix), value]);
+    for (const child of children) result = Buffer.concat([align(result), child]);
+    result.writeUInt16LE(result.length, 0);
+    result.writeUInt16LE(kind === 1 ? value.length / 2 : value.length, 2);
+    result.writeUInt16LE(kind, 4);
+    return result;
+}
+
+export function peResourceFixture(wide = true, many = 0) {
+    const header = peAddressFixture(wide);
+    const bytes = Buffer.alloc(0x5000);
+    header.bytes.copy(bytes);
+    const root = 0x800;
+    const resourceRva = 0x4000;
+    const imageSize = 0x8000;
+    const section = header.table + 3 * 40;
+    const directory = 88 + (wide ? 112 : 96) + 2 * 8;
+    bytes.writeUInt16LE(4, 70);
+    bytes.writeUInt32LE(imageSize, 88 + 56);
+    bytes.write('.rsrc', section);
+    bytes.writeUInt32LE(0x4000, section + 8);
+    bytes.writeUInt32LE(resourceRva, section + 12);
+    bytes.writeUInt32LE(0x4000, section + 16);
+    bytes.writeUInt32LE(root, section + 20);
+    bytes.writeUInt32LE(0x40000040, section + 36);
+    bytes.writeUInt32LE(resourceRva, directory);
+    bytes.writeUInt32LE(0x4000, directory + 4);
+
+    const manifest = Buffer.from('<?xml version="1.0"?><assembly><script>window.resourceExecuted = true</script><name>Test</name></assembly>');
+    const raw = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0, 0xff]);
+    const strings = Buffer.concat(Array.from({ length: 16 }, (_, i) => {
+        const value = Buffer.from(i === 0 ? 'Hello' : i === 1 ? 'măr 🚀' : '', 'utf16le');
+        const size = Buffer.alloc(2);
+        size.writeUInt16LE(value.length / 2);
+        return Buffer.concat([size, value]);
+    }));
+    const fixed = Buffer.alloc(52);
+    fixed.writeUInt32LE(0xfeef04bd, 0);
+    fixed.writeUInt32LE(0x10000, 4);
+    fixed.writeUInt32LE(0x10002, 8);
+    fixed.writeUInt32LE(0x30004, 12);
+    fixed.writeUInt32LE(0x50006, 16);
+    fixed.writeUInt32LE(0x70008, 20);
+    fixed.writeUInt32LE(0x3f, 24);
+    fixed.writeUInt32LE(0x40004, 32);
+    fixed.writeUInt32LE(1, 36);
+    const translation = Buffer.alloc(4);
+    translation.writeUInt16LE(0x409, 0);
+    translation.writeUInt16LE(1200, 2);
+    const version = versionBlock('VS_VERSION_INFO', fixed, 0, [
+        versionBlock('StringFileInfo', Buffer.alloc(0), 1, [
+            versionBlock('040904B0', Buffer.alloc(0), 1, [
+                versionBlock('CompanyName', Buffer.from('Test 🚀\0', 'utf16le'), 1),
+                versionBlock('FileDescription', Buffer.from('Example\0', 'utf16le'), 1)
+            ])
+        ]),
+        versionBlock('VarFileInfo', Buffer.alloc(0), 1, [versionBlock('Translation', translation, 0)])
+    ]);
+    const items = [
+        [6, 2, 0x409, strings, 1200],
+        [10, 7, 0x409, raw, 0],
+        [10, 7, 0x418, Buffer.alloc(0), 0],
+        [16, 1, 0x409, version, 1200],
+        [24, 1, 0x409, manifest, 65001],
+        ['Módulo 🚀', 'Ștergător', 0x418, Buffer.from('named'), 65001],
+        ...Array.from({ length: many }, (_, i) => [10, i + 10, 0x409, Buffer.from([i & 255]), 0])
+    ];
+    const tree = new Map();
+    for (const [type, name, lang, data, codePage] of items) {
+        if (!tree.has(type)) tree.set(type, new Map());
+        const names = tree.get(type);
+        if (!names.has(name)) names.set(name, new Map());
+        names.get(name).set(lang, { data, codePage });
+    }
+    let metadata = 0;
+    let payload = 0x2000;
+    const records = [];
+    function allocate(length, alignment = 4) {
+        metadata = Math.ceil(metadata / alignment) * alignment;
+        const at = metadata;
+        metadata += length;
+        if (metadata >= 0x2000) throw new Error('Resource fixture metadata exceeds its reserved range.');
+        return at;
+    }
+    function label(value) {
+        if (typeof value === 'number') return value;
+        const text = Buffer.from(value, 'utf16le');
+        const at = allocate(text.length + 2, 2);
+        bytes.writeUInt16LE(text.length / 2, root + at);
+        text.copy(bytes, root + at + 2);
+        return (0x80000000 | at) >>> 0;
+    }
+    function writeTree(map, path = []) {
+        const keys = [...map.keys()].sort((a, b) => typeof a === typeof b
+            ? typeof a === 'number' ? a - b : a.localeCompare(b)
+            : typeof a === 'string' ? -1 : 1);
+        const at = allocate(16 + keys.length * 8);
+        const named = keys.filter(k => typeof k === 'string').length;
+        bytes.writeUInt16LE(named, root + at + 12);
+        bytes.writeUInt16LE(keys.length - named, root + at + 14);
+        keys.forEach((key, i) => {
+            const entry = root + at + 16 + i * 8;
+            bytes.writeUInt32LE(label(key), entry);
+            const child = map.get(key);
+            if (child instanceof Map) {
+                bytes.writeUInt32LE((0x80000000 | writeTree(child, [...path, key])) >>> 0, entry + 4);
+            } else {
+                const relative = allocate(16);
+                payload = Math.ceil(payload / 4) * 4;
+                bytes.writeUInt32LE(relative, entry + 4);
+                bytes.writeUInt32LE(resourceRva + payload, root + relative);
+                bytes.writeUInt32LE(child.data.length, root + relative + 4);
+                bytes.writeUInt32LE(child.codePage, root + relative + 8);
+                child.data.copy(bytes, root + payload);
+                records.push({ path: [...path, key], record: root + relative, entry, offset: root + payload, data: child.data });
+                payload += child.data.length;
+            }
+        });
+        return at;
+    }
+    writeTree(tree);
+    return { bytes, root, resourceRva, section, directory, records, manifest, version, strings, raw };
+}

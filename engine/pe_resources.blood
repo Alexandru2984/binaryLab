@@ -1,0 +1,253 @@
+namespace binarylab
+
+priv const RESOURCE_DEPTH_LIMIT: u64 = 8
+priv const RESOURCE_NAME_LIMIT: u64 = 128
+
+@derive(std.Json)
+pub struct ResourceEntry {
+    pub index: u32
+    pub path: str
+    pub type_id: u32
+    pub name_id: u32
+    pub language_id: u32
+    pub entry_offset: u64
+    pub record_offset: u64
+    pub rva: str
+    pub size: u64
+    pub code_page: u32
+    pub available: bool
+    pub data_offset: u64
+    pub data_length: u64
+}
+
+@derive(std.Json)
+pub struct ResourcePage {
+    pub format: str
+    pub entries: Vec<ResourceEntry>
+    pub warnings: Vec<str>
+    pub next: u32
+}
+
+priv struct ResourceScan {
+    pub page: ResourcePage
+    pub from: u64
+    pub type_filter: u32
+    pub query: str
+    pub seen: u64
+    pub visited: u64
+}
+
+priv struct ResourceTree {
+    pub layout: PeSymbolLayout
+    pub directory: PeDirectory
+    pub ancestors: [u64; 8]
+}
+
+priv struct ResourceLabel {
+    pub text: str
+    pub id: u32
+}
+
+priv fn resource_warning(mut scan: ResourceScan, text: str) {
+    image_warning(mut scan.page.warnings, text)
+}
+
+priv fn resource_type_name(id: u32) -> str {
+    match id {
+        1 => "CURSOR", 2 => "BITMAP", 3 => "ICON", 4 => "MENU", 5 => "DIALOG", 6 => "STRING",
+        7 => "FONTDIR", 8 => "FONT", 9 => "ACCELERATOR", 10 => "RCDATA", 11 => "MESSAGETABLE",
+        12 => "GROUP_CURSOR", 14 => "GROUP_ICON", 16 => "VERSION", 17 => "DLGINCLUDE",
+        19 => "PLUGPLAY", 20 => "VXD", 21 => "ANICURSOR", 22 => "ANIICON", 23 => "HTML", 24 => "MANIFEST",
+        _ => ""
+    }
+}
+
+priv fn resource_utf8(mut out: std.bytes.Bytes, scalar: u64) {
+    if scalar < 128 { out.push_byte(scalar.to_u8()) }
+    else if scalar < 2048 {
+        out.push_byte((192 | scalar >> 6).to_u8())
+        out.push_byte((128 | scalar & 63).to_u8())
+    } else if scalar < 65536 {
+        out.push_byte((224 | scalar >> 12).to_u8())
+        out.push_byte((128 | scalar >> 6 & 63).to_u8())
+        out.push_byte((128 | scalar & 63).to_u8())
+    } else {
+        out.push_byte((240 | scalar >> 18).to_u8())
+        out.push_byte((128 | scalar >> 12 & 63).to_u8())
+        out.push_byte((128 | scalar >> 6 & 63).to_u8())
+        out.push_byte((128 | scalar & 63).to_u8())
+    }
+}
+
+// Decode counted UTF-16LE without reading past a resource name or value.
+priv fn resource_utf16(data: [u8], offset: u64, units: u64, maximum: u64) -> str {
+    if !contains_range(data, offset, units * 2) { return "" }
+    let limit = std.num.min(units, maximum)
+    let out = std.bytes.Bytes.with_capacity(limit * 3)
+    let i: u64 = 0
+    while i < limit {
+        let first = number(data, offset + i * 2, 2, true)
+        i += 1
+        let scalar = first
+        if first >= 0xd800 && first <= 0xdbff {
+            scalar = 0xfffd
+            if i < limit {
+                let second = number(data, offset + i * 2, 2, true)
+                if second >= 0xdc00 && second <= 0xdfff {
+                    scalar = 0x10000 + (first - 0xd800) * 1024 + second - 0xdc00
+                    i += 1
+                }
+            }
+        } else if first >= 0xdc00 && first <= 0xdfff { scalar = 0xfffd }
+        resource_utf8(mut out, scalar)
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if limit < units { text.push("…") }
+    text
+}
+
+priv fn resource_contains(directory: PeDirectory, relative: u64, size: u64) -> bool {
+    relative <= directory.length && size <= directory.length - relative
+}
+
+priv fn resource_label(mut scan: ResourceScan, data: [u8], directory: PeDirectory, raw: u64, depth: u64) -> ResourceLabel {
+    if raw & 0x80000000 != 0 {
+        let offset = raw & 0x7fffffff
+        if resource_contains(directory, offset, 2) {
+            let at = directory.offset + offset
+            let units = number(data, at, 2, true)
+            if resource_contains(directory, offset + 2, units * 2) {
+                let text = resource_utf16(data, at + 2, units, RESOURCE_NAME_LIMIT)
+                return ResourceLabel { text: if text == "" { "(empty name)" } else { text }, id: NOT_FOUND }
+            }
+        }
+        resource_warning(mut scan, "A PE resource name is truncated or outside the directory.")
+        return ResourceLabel { text: "(invalid name)", id: NOT_FOUND }
+    }
+    let id = raw.to_u32()
+    let text = "#${id}"
+    if depth == 0 {
+        let name = resource_type_name(id)
+        if name != "" { text = "${name} (#${id})" }
+    } else if depth == 2 {
+        text = hex_value(raw, if raw <= 65535 { 4u64 } else { 8u64 })
+    }
+    ResourceLabel { text: text, id: id }
+}
+
+priv fn resource_leaf(mut scan: ResourceScan, data: [u8], tree: ResourceTree, path: str, type_id: u32, name_id: u32, language: u32, entry_at: u64, relative: u64) -> bool {
+    if !resource_contains(tree.directory, relative, 16) {
+        resource_warning(mut scan, "A PE resource data entry extends beyond the directory.")
+        return false
+    }
+    if scan.seen >= SYMBOL_SCAN_LIMIT {
+        resource_warning(mut scan, "Only the first 131,072 resource leaves are scanned.")
+        return true
+    }
+    let index = scan.seen
+    scan.seen += 1
+    if index < scan.from || (scan.type_filter != NOT_FOUND && scan.type_filter != type_id) ||
+        (scan.query != "" && !std.text.contains(path, scan.query)) { return false }
+    if scan.page.entries.len() >= SYMBOL_PAGE_SIZE { scan.page.next = index.to_u32(); return true }
+    let at = tree.directory.offset + relative
+    let rva = number(data, at, 4, true)
+    let size = number(data, at + 4, 4, true)
+    let available = size == 0
+    let payload = empty_span()
+    if size != 0 && address_fits(rva, size, 4294967295) {
+        match pe_rva_resolve(data, tree.layout, rva, size, true) {
+            .Some(span) => { payload = FileSpan { offset: span.offset, length: size }; available = true },
+            .None => {}
+        }
+    }
+    if !available { resource_warning(mut scan, "A PE resource payload has missing or ambiguous file backing.") }
+    scan.page.entries.push(ResourceEntry {
+        index: index.to_u32(), path: path.clone(), type_id: type_id, name_id: name_id, language_id: language,
+        entry_offset: entry_at, record_offset: at, rva: hex_value(rva, 8), size: size,
+        code_page: number(data, at + 8, 4, true).to_u32(), available: available,
+        data_offset: payload.offset, data_length: payload.length
+    })
+    false
+}
+
+priv fn resource_walk(mut scan: ResourceScan, data: [u8], mut tree: ResourceTree, relative: u64, depth: u64, path: str, type_id: u32, name_id: u32, language: u32) -> bool {
+    if depth >= RESOURCE_DEPTH_LIMIT {
+        resource_warning(mut scan, "PE resource directory nesting exceeds eight levels.")
+        return false
+    }
+    for i in 0..depth {
+        if tree.ancestors[i] == relative { resource_warning(mut scan, "A PE resource directory contains a cycle."); return false }
+    }
+    if !resource_contains(tree.directory, relative, 16) {
+        resource_warning(mut scan, "A PE resource directory header extends beyond the directory.")
+        return false
+    }
+    tree.ancestors[depth] = relative
+    let at = tree.directory.offset + relative
+    let named = number(data, at + 12, 2, true)
+    let count = named + number(data, at + 14, 2, true)
+    let available = (tree.directory.length - relative - 16) / 8
+    if count > available { resource_warning(mut scan, "A PE resource directory has truncated entries.") }
+    for i in 0..std.num.min(count, available) {
+        if scan.visited >= SYMBOL_SCAN_LIMIT {
+            resource_warning(mut scan, "Only the first 131,072 resource directory entries are traversed.")
+            return true
+        }
+        scan.visited += 1
+        let entry = at + 16 + i * 8
+        let raw = number(data, entry, 4, true)
+        if (i < named) != (raw & 0x80000000 != 0) { resource_warning(mut scan, "A PE resource directory has inconsistent named-entry counts.") }
+        let label = resource_label(mut scan, data, tree.directory, raw, depth)
+        let full = if path == "" { label.text.clone() } else { "${path} / ${label.text}" }
+        let child_type = if depth == 0 { label.id } else { type_id }
+        let child_name = if depth == 1 { label.id } else { name_id }
+        let child_language = if depth == 2 { label.id } else { language }
+        let child = number(data, entry + 4, 4, true)
+        if child & 0x80000000 != 0 {
+            if resource_walk(mut scan, data, mut tree, child & 0x7fffffff, depth + 1, full, child_type, child_name, child_language) { return true }
+        } else {
+            if depth != 2 { resource_warning(mut scan, "A PE resource leaf is at a nonstandard directory depth.") }
+            if resource_leaf(mut scan, data, tree, full, child_type, child_name, child_language, entry, child) { return true }
+        }
+    }
+    false
+}
+
+pub fn inspect_resources(data: [u8], from: u64, type_filter: u32, query: str) -> ResourcePage {
+    let scan = ResourceScan { page: ResourcePage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND },
+        from: from, type_filter: type_filter, query: query.clone(), seen: 0, visited: 0 }
+    if data.len() > MAX_FILE_BYTES || from > SYMBOL_SCAN_LIMIT || query.len() > 512 {
+        resource_warning(mut scan, "Resource scan settings exceed the supported limits.")
+    } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
+        scan.page.format = "PE"
+        let parser = SymbolScan { page: SymbolPage { format: "PE", entries: [], warnings: [], next: NOT_FOUND },
+            from: 0, seen: 0, category: 0, query: "" }
+        match pe_symbol_layout(mut parser, data) {
+            .Some(layout) => {
+                match pe_directory(mut parser, data, layout, 2, 16) {
+                    .Some(directory) => {
+                        if !address_fits(directory.rva, directory.size, 4294967295) {
+                            resource_warning(mut scan, "PE resource directory exceeds the RVA address space.")
+                        } else {
+                            let tree = ResourceTree { layout: layout, directory: directory, ancestors: [0; 8] }
+                            let _ = resource_walk(mut scan, data, mut tree, 0, 0, "", NOT_FOUND, NOT_FOUND, NOT_FOUND)
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+        for i in 0..parser.page.warnings.len() { resource_warning(mut scan, parser.page.warnings[i]) }
+    }
+    scan.page
+}
+
+@export("bl_resources") pub fn export_resources(data: [u8], from: u32, type_filter: u32, query: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_resources(data, from.to_u64(), type_filter, std.text.from_utf8_lossy(query))
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

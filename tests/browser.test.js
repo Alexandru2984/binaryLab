@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture, elfDynamicFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture, elfDynamicFixture, peResourceFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, relocations, dynamic tables, BPS patches and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, relocations, dynamic tables, resources, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -400,7 +400,7 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     assert.equal(await page.locator('#alignment-apply').isDisabled(), true);
 
     // The worker must reject stale change IDs independently of the interface.
-    const rejected = await page.evaluate(async wasmBytes => {
+    const rejected = await page.evaluate(async ({ wasmBytes, resourceBytes }) => {
         const worker = new Worker(new URL('./engine-worker.js', location.href), { type: 'module' });
         let id = 0;
         function request(action, params = {}) {
@@ -431,10 +431,15 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
             const code = await request('openWasmFunction', { side: 'primary', index: 1 });
             await request('edit', { offset: 0, removed: 1, bytes: Uint8Array.of(1) });
             const staleCode = await request('wasmCodePage', { id: code.result.id, index: 1 });
+            await request('open', { side: 'primary', file: new File([Uint8Array.from(resourceBytes)], 'resources.exe') });
+            const catalog = await request('resources', { side: 'primary' });
+            await request('edit', { offset: 0, removed: 1, bytes: Uint8Array.of(0) });
+            const staleResource = await request('downloadResource', { id: catalog.result.id, index: catalog.result.entries[0].index });
             return !stale.ok && stale.error.includes('comparison changed') && !stalePreview.ok && stalePreview.error.includes('comparison changed') &&
-                !stalePlan.ok && stalePlan.error.includes('replacement plan changed') && !staleCode.ok && staleCode.error.includes('session has expired');
+                !stalePlan.ok && stalePlan.error.includes('replacement plan changed') && !staleCode.ok && staleCode.error.includes('session has expired') &&
+                !staleResource.ok && staleResource.error.includes('resource session has expired');
         } finally { worker.terminate(); }
-    }, Array.from(wasmCodeFixture()));
+    }, { wasmBytes: Array.from(wasmCodeFixture()), resourceBytes: Array.from(peResourceFixture().bytes) });
     assert.equal(rejected, true);
     await page.setViewportSize({ width: 1440, height: 900 });
     const searchSource = Buffer.from([0xab, 0x1f, 0xab, 0x2f, 0xae, 0x5f, 0x11]);
@@ -742,6 +747,59 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     await page.locator('.dynamic-detail').getByText('libone.so', { exact: true }).waitFor();
     await page.locator('.dynamic-target').click();
     await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x00001001'));
+    const resourceImage = peResourceFixture(true, 70);
+    await page.locator('#file').setInputFiles({ name: 'resources.exe', mimeType: 'application/octet-stream', buffer: resourceImage.bytes });
+    await page.locator('#file-name').getByText('resources.exe', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Resources', exact: true }).click();
+    await page.locator('#resource-status').getByText('64 resources · more results available').waitFor();
+    await page.locator('.resource-path').getByText('Módulo 🚀 / Ștergător / 0x0418', { exact: true }).waitFor();
+    await page.locator('#resource-next').click();
+    await page.locator('#resource-status').getByText('12 resources · end of results').waitFor();
+    assert.equal(await page.locator('#resource-next').isDisabled(), true);
+    await page.locator('#resource-previous').click();
+
+    async function filterResources(type, query, message) {
+        await page.locator('#resource-type').selectOption(type);
+        await page.locator('#resource-query').fill(query);
+        await page.locator('#resource-filter').click();
+        await page.locator('#resource-status').getByText(message, { exact: true }).waitFor();
+    }
+    await filterResources('24', '', '1 resource · end of results');
+    await page.locator('.resource-entry').getByText('MANIFEST (#24) / #1 / 0x0409', { exact: true }).click();
+    await page.locator('.resource-preview').getByText(/<script>window.resourceExecuted = true<\/script>/).waitFor();
+    assert.equal(await page.evaluate(() => window.resourceExecuted), undefined);
+    await page.getByRole('button', { name: 'Select payload', exact: true }).click();
+    const manifestRecord = resourceImage.records.find(r => r.path[0] === 24);
+    await page.waitForFunction(offset => document.getElementById('selection-label').textContent.includes('A · 0x' + offset.toString(16).toUpperCase().padStart(8, '0')), manifestRecord.offset);
+    assert.deepEqual((await downloadFile('#resource-download')).bytes, resourceImage.manifest);
+    await page.locator('#resource-back').click();
+    await filterResources('16', '', '1 resource · end of results');
+    await page.locator('.resource-entry').click();
+    await page.locator('.resource-field-value').getByText('1.2.3.4', { exact: true }).waitFor();
+    await page.locator('.resource-field').filter({ has: page.getByText('File version', { exact: true }) }).click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.includes('Selected 8 B'));
+    await page.locator('.resource-field-value').getByText('Test 🚀', { exact: true }).waitFor();
+    await page.locator('#resource-back').click();
+    await filterResources('6', '', '1 resource · end of results');
+    await page.locator('.resource-entry').click();
+    await page.locator('.resource-field-value').getByText('măr 🚀', { exact: true }).waitFor();
+
+    const resourceB = peResourceFixture(false);
+    await page.locator('#comparison-file').setInputFiles({ name: 'resources-b.exe', mimeType: 'application/octet-stream', buffer: resourceB.bytes });
+    await page.locator('#comparison-name').getByText('resources-b.exe', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await filterResources('10', '0x0418', '1 resource · end of results');
+    await page.locator('.resource-entry').click();
+    await page.locator('#resource-results').getByText('Empty resource.', { exact: true }).waitFor();
+    assert.equal((await downloadFile('#resource-download')).bytes.length, 0);
+    await page.locator('#resource-back').click();
+    await filterResources('10', '0x0409', '1 resource · end of results');
+    await page.locator('.resource-entry').click();
+    await page.getByRole('button', { name: 'Data entry', exact: true }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.startsWith('B ·'));
+    assert.deepEqual((await downloadFile('#resource-download')).bytes, resourceB.raw);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);

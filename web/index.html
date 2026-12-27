@@ -66,7 +66,7 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button><button type="button" data-structure-view="dynamic" aria-pressed="false">Dynamic</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button><button type="button" data-structure-view="dynamic" aria-pressed="false">Dynamic</button><button type="button" data-structure-view="resources" aria-pressed="false">Resources</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -133,6 +133,23 @@
               <div id="dynamic-warnings"></div>
               <div id="dynamic-results"></div>
               <div class="strings-pages"><button id="dynamic-previous" class="button compact" disabled>‹ Previous</button><span id="dynamic-page"></span><button id="dynamic-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-resources" hidden>
+              <div id="resource-catalog">
+                <form id="resource-form" class="strings-form">
+                  <label for="resource-type">Type</label><select id="resource-type"><option value="4294967295">All types</option><option value="3">Icon</option><option value="14">Group icon</option><option value="2">Bitmap</option><option value="6">String table</option><option value="10">Raw data</option><option value="16">Version</option><option value="24">Manifest</option><option value="23">HTML</option></select>
+                  <label for="resource-query">Contains</label><input id="resource-query" maxlength="128" placeholder="Type, name or language" spellcheck="false">
+                  <button id="resource-filter" class="button compact primary" type="submit">Filter resources</button>
+                </form>
+              </div>
+              <div id="resource-detail" hidden>
+                <button id="resource-back" class="button compact" type="button">‹ Resources</button>
+                <div id="resource-heading"></div>
+              </div>
+              <p id="resource-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="resource-warnings"></div>
+              <div id="resource-results"></div>
+              <div id="resource-pagination" class="strings-pages"><button id="resource-previous" class="button compact" disabled>‹ Previous</button><span id="resource-page"></span><button id="resource-next" class="button compact" disabled>Next ›</button></div>
             </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>

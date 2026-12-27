@@ -96,11 +96,11 @@ priv fn pe_directory(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout, i
     let rva = number(data, at, 4, true)
     let size = number(data, at + 4, 4, true)
     if rva == 0 && size == 0 { return .None }
-    let label = if index == 5 { "base relocation" } else { "import or export" }
+    let label = if index == 5 { "base relocation" } else if index == 2 { "resource" } else { "import or export" }
     if rva == 0 || size < minimum { symbol_warning(mut scan, "Invalid PE ${label} directory size."); return .None }
-    let resolved = if index == 5 { pe_rva_resolve(data, layout, rva, minimum, true) } else { pe_rva(data, layout, rva, minimum) }
+    let resolved = if index == 5 || index == 2 { pe_rva_resolve(data, layout, rva, minimum, true) } else { pe_rva(data, layout, rva, minimum) }
     match resolved {
-        .None => { symbol_warning(mut scan, if index == 5 { "A PE base relocation directory RVA has no unambiguous file backing." } else { "A PE import or export directory RVA has no file backing." }); .None }
+        .None => { symbol_warning(mut scan, if index == 5 || index == 2 { "A PE ${label} directory RVA has no unambiguous file backing." } else { "A PE import or export directory RVA has no file backing." }); .None }
         .Some(span) => {
             if size > span.length { symbol_warning(mut scan, "A PE ${label} directory is truncated.") }
             .Some(PeDirectory { rva: rva, size: size, offset: span.offset, length: std.num.min(size, span.length) })

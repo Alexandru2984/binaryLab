@@ -5,6 +5,7 @@ import { setupWasmCode } from './wasm-code.js';
 import { setupAddresses } from './addresses.js';
 import { setupRelocations } from './relocations.js';
 import { setupDynamic } from './dynamic.js';
+import { setupResources } from './resources.js';
 import { setupAlignment } from './alignment.js';
 import { setupSearch } from './search.js';
 import { parseHex, parseSearchPattern } from './patterns.js';
@@ -66,6 +67,7 @@ const totalLength = () => Math.max(state.primary?.length ?? 0, state.comparison?
 const inspectorOptions = {
     rpc, getState: () => state, element, hex, bytesLabel,
     getSelection: () => ({ side: selection.side, ...range() }),
+    downloadBytes,
     reportError: error => status(error.message, true),
     selectRange: async (side, offset, length) => {
         if (busy) return;
@@ -79,7 +81,8 @@ const codeView = setupWasmCode(inspectorOptions);
 const addressView = setupAddresses(inspectorOptions);
 const relocationView = setupRelocations(inspectorOptions);
 const dynamicView = setupDynamic(inspectorOptions);
-const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView, relocationView, dynamicView });
+const resourceView = setupResources(inspectorOptions);
+const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView, relocationView, dynamicView, resourceView });
 const alignment = setupAlignment({
     ...inspectorOptions,
     getBusy: () => busy,

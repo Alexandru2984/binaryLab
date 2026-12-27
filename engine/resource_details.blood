@@ -1,0 +1,143 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct ResourceField {
+    pub name: str
+    pub value: str
+    pub offset: u64
+    pub length: u64
+}
+
+@derive(std.Json)
+pub struct ResourceDetails {
+    pub fields: Vec<ResourceField>
+    pub warnings: Vec<str>
+}
+
+priv fn resource_field(mut report: ResourceDetails, name: str, value: str, offset: u64, length: u64) {
+    if report.fields.len() < 128 {
+        report.fields.push(ResourceField { name: name.clone(), value: value.clone(), offset: offset, length: length })
+    } else { image_warning(mut report.warnings, "Only the first 128 decoded resource fields are displayed.") }
+}
+
+priv fn resource_string_block(mut report: ResourceDetails, data: [u8], name_id: u32) {
+    let cursor: u64 = 0
+    for i in 0..16u64 {
+        if data.len() - cursor < 2 { image_warning(mut report.warnings, "Truncated PE string-table length."); return }
+        let units = number(data, cursor, 2, true)
+        cursor += 2
+        let size = units * 2
+        if size > data.len() - cursor { image_warning(mut report.warnings, "Truncated PE string-table value."); return }
+        if units != 0 {
+            let name = if name_id != NOT_FOUND && name_id > 0 { "String #${(name_id.to_u64() - 1) * 16 + i}" } else { "String slot ${i}" }
+            resource_field(mut report, name, resource_utf16(data, cursor, units, 1024), cursor, size)
+        }
+        cursor += size
+    }
+    if cursor != data.len() { image_warning(mut report.warnings, "Unexpected bytes after the 16 string-table entries.") }
+}
+
+priv fn version_number(data: [u8], at: u64) -> str {
+    let high = number(data, at, 4, true)
+    let low = number(data, at + 4, 4, true)
+    "${high >> 16}.${high & 65535}.${low >> 16}.${low & 65535}"
+}
+
+priv fn resource_fixed_version(mut report: ResourceDetails, data: [u8], at: u64, length: u64) {
+    if length < 52 || number(data, at, 4, true) != 0xfeef04bd {
+        image_warning(mut report.warnings, "Invalid VS_FIXEDFILEINFO signature or size.")
+        return
+    }
+    resource_field(mut report, "File version", version_number(data, at + 8), at + 8, 8)
+    resource_field(mut report, "Product version", version_number(data, at + 16), at + 16, 8)
+    resource_field(mut report, "File flags mask", hex_value(number(data, at + 24, 4, true), 8), at + 24, 4)
+    resource_field(mut report, "File flags", hex_value(number(data, at + 28, 4, true), 8), at + 28, 4)
+    resource_field(mut report, "File OS", hex_value(number(data, at + 32, 4, true), 8), at + 32, 4)
+    resource_field(mut report, "File type", hex_value(number(data, at + 36, 4, true), 8), at + 36, 4)
+    resource_field(mut report, "File subtype", hex_value(number(data, at + 40, 4, true), 8), at + 40, 4)
+}
+
+priv fn version_align(offset: u64) -> u64 { (offset + 3) & ~3u64 }
+
+priv fn version_walk(mut report: ResourceDetails, data: [u8], start: u64, bound: u64, depth: u64, parent: str, mut visited: u64) -> bool {
+    if depth >= RESOURCE_DEPTH_LIMIT || visited >= 512 {
+        image_warning(mut report.warnings, "Version resource exceeds the nesting or record limit.")
+        return false
+    }
+    visited += 1
+    if start > bound || bound - start < 6 { image_warning(mut report.warnings, "Truncated version resource record."); return false }
+    let length = number(data, start, 2, true)
+    let value_units = number(data, start + 2, 2, true)
+    let kind = number(data, start + 4, 2, true)
+    if length < 6 || length > bound - start || kind > 1 {
+        image_warning(mut report.warnings, "Invalid version resource record length or type.")
+        return false
+    }
+    let end = start + length
+    let key_start = start + 6
+    let key_end = key_start
+    while end - key_end >= 2 && key_end - key_start < 512 && number(data, key_end, 2, true) != 0 {
+        key_end += 2
+    }
+    if end - key_end < 2 || number(data, key_end, 2, true) != 0 {
+        image_warning(mut report.warnings, "Unterminated or oversized version resource key.")
+        return false
+    }
+    let key = resource_utf16(data, key_start, (key_end - key_start) / 2, 128)
+    if depth == 0 && (key != "VS_VERSION_INFO" || kind != 0) {
+        image_warning(mut report.warnings, "Invalid VS_VERSION_INFO root.")
+        return false
+    }
+    let path = if parent == "" { key.clone() } else { "${parent} / ${key}" }
+    let value_at = version_align(key_end + 2)
+    let size = value_units * if kind == 1 { 2u64 } else { 1u64 }
+    if size != 0 {
+        if value_at > end || size > end - value_at { image_warning(mut report.warnings, "Truncated version resource value."); return false }
+        if depth == 0 {
+            resource_fixed_version(mut report, data, value_at, size)
+        } else if kind == 1 {
+            let units = value_units
+            while units > 0 && number(data, value_at + (units - 1) * 2, 2, true) == 0 { units -= 1 }
+            resource_field(mut report, path, resource_utf16(data, value_at, units, 512), value_at, size)
+        } else if key == "Translation" {
+            if size % 4 != 0 { image_warning(mut report.warnings, "Incomplete version translation pair.") }
+            for i in 0..std.num.min(size / 4, 32u64) {
+                let at = value_at + i * 4
+                let language = hex_value(number(data, at, 2, true), 4)
+                let code_page = number(data, at + 2, 2, true)
+                resource_field(mut report, "Translation", "${language} · Code page ${code_page}", at, 4)
+            }
+        }
+    }
+    let child = version_align(value_at + size)
+    while child < end {
+        if end - child < 6 {
+            if end - child > 3 { image_warning(mut report.warnings, "Partial version resource child header.") }
+            break
+        }
+        let child_size = number(data, child, 2, true)
+        if !version_walk(mut report, data, child, end, depth + 1, path, mut visited) { return false }
+        child = version_align(child + child_size)
+    }
+    true
+}
+
+pub fn inspect_resource_details(data: [u8], type_id: u32, name_id: u32) -> ResourceDetails {
+    let report = ResourceDetails { fields: [], warnings: [] }
+    if data.len() > MAX_FILE_BYTES { report.warnings.push("Resource exceeds the file size limit.") }
+    else if type_id == 6 { resource_string_block(mut report, data, name_id) }
+    else if type_id == 16 {
+        let visited: u64 = 0
+        let _ = version_walk(mut report, data, 0, data.len(), 0, "", mut visited)
+    }
+    report
+}
+
+@export("bl_resource_details") pub fn export_resource_details(data: [u8], type_id: u32, name_id: u32, mut out: [u8]) -> u32 {
+    let report = inspect_resource_details(data, type_id, name_id)
+    let encoded = std.json.encode(report)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

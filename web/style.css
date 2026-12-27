@@ -271,3 +271,9 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .dynamic-entry .dynamic-record { border-bottom: 0; gap: 5px; }
 .dynamic-record .dynamic-detail, .dynamic-interpreter .dynamic-detail { color: var(--accent); }
 .dynamic-target { max-width: 100%; font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; }
+
+#resource-status.error { color: var(--danger); }
+#resource-page { color: var(--muted); font: 11px var(--mono); text-align: center; }
+.resource-actions { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+.resource-field-value { color: var(--accent); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.resource-preview { font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; padding: 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }

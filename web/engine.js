@@ -152,6 +152,45 @@ export class BinaryEngine {
         }
     }
 
+    resources(buffer, { from = 0, type = NOT_FOUND, query = '' } = {}) {
+        if (!Number.isInteger(from) || from < 0 || from > 131072 || !Number.isInteger(type) ||
+            type < 0 || type > NOT_FOUND || typeof query !== 'string') throw new Error('Invalid resource scan settings.');
+        const bytes = new TextEncoder().encode(query);
+        if (bytes.length > 512) throw new Error('Resource filters are limited to 512 UTF-8 bytes.');
+        const filter = this.upload(bytes);
+        let output;
+        try {
+            output = this.allocate(1024 * 1024);
+            const size = this.exports.bl_resources(buffer.ptr, buffer.length, from, type,
+                filter.ptr, filter.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The resource catalog exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(filter);
+        }
+    }
+
+    resourceDetails(buffer, resource) {
+        const { data_offset: offset, data_length: length, type_id: type, name_id: name } = resource;
+        if (!resource.available || !Number.isInteger(offset) || !Number.isInteger(length) ||
+            offset < 0 || length < 0 || offset + length > buffer.length ||
+            !Number.isInteger(type) || type < 0 || type > NOT_FOUND || !Number.isInteger(name) || name < 0 || name > NOT_FOUND) {
+            throw new Error('Invalid resource payload.');
+        }
+        const output = this.allocate(2 * 1024 * 1024);
+        try {
+            const size = this.exports.bl_resource_details(buffer.ptr + offset, length, type, name,
+                output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The resource details exceeded their limit.');
+            const report = JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+            for (const field of report.fields) field.offset += offset;
+            return report;
+        } finally {
+            this.free(output);
+        }
+    }
+
     dynamic(buffer, { from = 0, category = 0, query = '' } = {}) {
         if (!Number.isInteger(from) || from < 0 || from > 4096 || ![0, 1, 2, 3, 4, 5].includes(category) ||
             typeof query !== 'string') throw new Error('Invalid dynamic scan settings.');

@@ -1,6 +1,6 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping, relocation decoding, ELF dynamic linking inspection and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping, relocation decoding, ELF dynamic linking inspection, PE resource decoding and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
@@ -10,6 +10,7 @@ A browser-based binary inspector, hex editor, and binary comparison tool. The pa
 - Map ELF virtual addresses and PE virtual addresses/RVAs to file offsets in both directions. Inspect loadable ranges, permissions, entry points, zero-filled memory, raw padding and overlapping mappings.
 - Inspect ELF program interpreters, declared library dependencies, search paths, dynamic flags and table pointers. Decode dynamic symbols and relocations in sectionless images using PT_DYNAMIC and PT_LOAD.
 - Inspect ELF REL, RELA and packed RELR relocation sections and PE image base relocations. Filter by type, symbol, table or target address, and select encoded records or file-backed relocation locations.
+- Browse PE resource types, names and languages, inspect string tables and version information, preview manifests and download exact resource payloads.
 - Disassemble core WebAssembly function bodies, including private and imported functions in the catalog, custom function names, local declarations, instruction operands, nested control depth and direct function references. Select instruction bytes or navigate between functions.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards. Hex patterns support whole-byte and nibble wildcards. Find all matches with exact counts, paginated results and byte previews.
@@ -78,6 +79,18 @@ The [ELF dynamic linking format](https://gabi.xinuos.com/elf/08-dynamic.html) de
 
 For sectionless images, the Symbols view uses DT_SYMTAB/DT_SYMENT and a validated symbol count from DT_SYMTABSZ, the System V hash table or [GNU hash buckets and chains](https://sourceware.org/pipermail/binutils/2006-October/049450.html). The Relocations view uses the dynamic relocation table address, size and entry-size tags, retaining numeric symbol indexes if names are unavailable. File locations must resolve through unambiguous PT_LOAD mappings. Dynamic records are limited to 4,096 tags in pages of 64, program headers to 512, and GNU hash bucket and chain scans to 131,072 entries. Incomplete PT_DYNAMIC arrays can be inspected but cannot drive sectionless symbol or relocation decoding.
 
+## PE resources
+
+Open **Structure → Resources** for a PE32 or PE32+ image in either file slot. The inspector walks the [PE resource directory](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-rsrc-section), preserving named and numeric type/name/language entries, including Unicode names. Filter by a common resource type or a case-sensitive substring of the displayed path. Select a leaf to view its RVA, declared size, code page, encoded directory entry and data entry.
+
+**Select payload** highlights the complete file-backed bytes. **Download resource** exports those exact bytes as a local download, including empty resources. Missing, truncated or conflicting RVA mappings remain visible but cannot be downloaded. Icons, images and other binary resources have a bounded byte preview and can be extracted in their original encoded format.
+
+- [String-table resources](https://learn.microsoft.com/en-us/windows/win32/menurc/resource-types) decode the 16 counted UTF-16LE strings and calculate the individual string IDs for numeric blocks.
+- [Version resources](https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo) decode fixed file and product versions, flags, nested string fields and language/code-page translation pairs.
+- Manifest and HTML resources display bounded plain-text previews, with UTF-8/UTF-16 byte-order-mark handling and UTF-16 XML-prefix detection. Embedded markup is displayed as text.
+
+The tree traversal detects directory cycles and is limited to eight levels, 131,072 directory entries and 131,072 leaves, with pages of 64 matching resources. Named path components use 128 UTF-16-unit previews. Version decoding is bounded to 512 records and 128 displayed fields. Text previews contain up to 16 KiB, byte previews up to 256 bytes, and decoded string values use bounded character previews. The extracted payload itself is complete. Resource sessions are invalidated when either file is replaced or edited.
+
 ## WebAssembly code
 
 Open **Structure → WASM code** for either file, or select **Open function** on a WebAssembly function entry in Symbols. The catalog displays function indices, type indices, import declarations and file-backed code bodies. Export names and the function-name subsection of the optional custom name section label functions. Filter by a case-sensitive substring of the displayed name or index.
@@ -127,6 +140,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
 - `engine/elf_dynamic.blood`, `engine/dynamic_report.blood`, `engine/dynamic_symbols.blood`, `engine/dynamic_relocations.blood` — ELF dynamic tag parsing and sectionless linker metadata.
+- `engine/pe_resources.blood`, `engine/resource_details.blood` — bounded resource tree traversal and string/version decoding.
 - `engine/addresses.blood` — checked ELF and PE image ranges and bidirectional address resolution.
 - `engine/relocations.blood`, `engine/elf_relocations.blood`, `engine/pe_relocations.blood`, `engine/relocation_types.blood` — bounded relocation inspection and architecture-specific identifiers.
 - `engine/wasm_functions.blood`, `engine/wasm_code.blood`, `engine/wasm_opcodes.blood` — bounded function catalog, instruction decoding and opcode assignments.
@@ -138,6 +152,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `web/addresses.js` — address lookups, image ranges and byte navigation.
 - `web/relocations.js` — relocation filtering, paging and byte navigation.
 - `web/dynamic.js` — dynamic tags, interpreter and dependency navigation.
+- `web/resources.js` — resource catalog, previews, field navigation and payload downloads.
 - `web/wasm-code.js` — function catalog, instruction pages and direct function navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
 - `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.

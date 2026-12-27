@@ -16,6 +16,8 @@ let replacementPlan = null;
 let replacementSerial = 0;
 let codeSession = null;
 let codeSerial = 0;
+let resourceSession = null;
+let resourceSerial = 0;
 
 const historyLimit = 8 * 1024 * 1024;
 
@@ -42,6 +44,7 @@ function invalidateDerivedState() {
     alignmentCache = null;
     replacementPlan = null;
     codeSession = null;
+    resourceSession = null;
 }
 
 function rememberPatch(patch) {
@@ -175,6 +178,16 @@ function codePage(engine, id, index) {
     return { id, func, index, page };
 }
 
+function resourceEntry(engine, { id, index }) {
+    if (!resourceSession || id !== resourceSession.id || !Number.isInteger(index) || index < 0 || index >= 131072) {
+        throw new Error('The resource session has expired. Reopen the resource catalog.');
+    }
+    const { entry } = resourceSession;
+    const resource = engine.resources(entry.buffer, { from: index }).entries[0];
+    if (!resource || resource.index !== index) throw new Error('The resource is outside the available catalog.');
+    return { entry, resource };
+}
+
 async function handle(engine, action, params) {
     const { offset, length, file, side } = params;
     switch (action) {
@@ -246,6 +259,28 @@ async function handle(engine, action, params) {
             if (action === 'dynamic') return engine.dynamic(entry.buffer, params);
             if (action === 'wasmFunctions') return engine.wasmFunctions(entry.buffer, params);
             return engine.strings(entry.buffer, params);
+        }
+        case 'resources': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry) throw new Error('Open the file before inspecting resources.');
+            const page = engine.resources(entry.buffer, params);
+            if (!resourceSession || resourceSession.entry !== entry) resourceSession = { id: ++resourceSerial, entry };
+            return { ...page, id: resourceSession.id };
+        }
+        case 'openResource': {
+            const { entry, resource } = resourceEntry(engine, params);
+            const details = resource.available ? engine.resourceDetails(entry.buffer, resource) : { fields: [], warnings: [] };
+            const text = resource.type_id === 24 || resource.type_id === 23;
+            const preview = resource.available ? engine.read(entry.buffer, resource.data_offset,
+                Math.min(resource.data_length, text ? 16384 : 256)) : new Uint8Array();
+            return { result: { resource, details, preview }, transfer: [preview.buffer] };
+        }
+        case 'downloadResource': {
+            const { entry, resource } = resourceEntry(engine, params);
+            if (!resource.available) throw new Error('The resource does not have complete file backing.');
+            const bytes = engine.read(entry.buffer, resource.data_offset, resource.data_length);
+            const name = 'resource-' + resource.index + (resource.type_id === 24 ? '.xml' : '.bin');
+            return { result: { name, bytes }, transfer: [bytes.buffer] };
         }
         case 'addressMap': {
             const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
