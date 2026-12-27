@@ -3,6 +3,7 @@ import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
 import { setupWasmCode } from './wasm-code.js';
 import { setupAddresses } from './addresses.js';
+import { setupRelocations } from './relocations.js';
 import { setupAlignment } from './alignment.js';
 import { setupSearch } from './search.js';
 import { parseHex, parseSearchPattern } from './patterns.js';
@@ -75,7 +76,8 @@ const inspectorOptions = {
 const analysis = setupAnalysis(inspectorOptions);
 const codeView = setupWasmCode(inspectorOptions);
 const addressView = setupAddresses(inspectorOptions);
-const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView });
+const relocationView = setupRelocations(inspectorOptions);
+const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView, relocationView });
 const alignment = setupAlignment({
     ...inspectorOptions,
     getBusy: () => busy,

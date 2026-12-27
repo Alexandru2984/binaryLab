@@ -50,10 +50,19 @@ priv fn pe_symbol_layout(mut scan: SymbolScan, data: [u8]) -> Option<PeSymbolLay
 
 // Resolve a contiguous file-backed RVA range without treating virtual padding as file bytes.
 priv fn pe_rva(data: [u8], layout: PeSymbolLayout, rva: u64, needed: u64) -> Option<FileSpan> {
-    if rva == 0 || rva > 4294967295 { return .None }
+    if rva == 0 { return .None }
+    pe_rva_resolve(data, layout, rva, needed, false)
+}
+
+priv fn pe_rva_resolve(data: [u8], layout: PeSymbolLayout, rva: u64, needed: u64, unique: bool) -> Option<FileSpan> {
+    if rva > 4294967295 { return .None }
+    let found = empty_span()
     if rva < layout.headers_size && rva < data.len() {
         let length = std.num.min(layout.headers_size - rva, data.len() - rva)
-        if needed <= length { return .Some(FileSpan { offset: rva, length: length }) }
+        if needed <= length {
+            found = FileSpan { offset: rva, length: length }
+            if !unique { return .Some(found) }
+        }
     }
     for i in 0..layout.section_count {
         let s = layout.sections + i * 40
@@ -65,9 +74,12 @@ priv fn pe_rva(data: [u8], layout: PeSymbolLayout, rva: u64, needed: u64) -> Opt
         if delta > data.len() - raw_at { continue }
         let offset = raw_at + delta
         let length = std.num.min(raw_size - delta, data.len() - offset)
-        if needed <= length { return .Some(FileSpan { offset: offset, length: length }) }
+        if needed > length { continue }
+        if !unique { return .Some(FileSpan { offset: offset, length: length }) }
+        if found.length != 0 && found.offset != offset { return .None }
+        if found.length == 0 || length < found.length { found = FileSpan { offset: offset, length: length } }
     }
-    .None
+    if found.length != 0 { .Some(found) } else { .None }
 }
 
 priv fn pe_symbol_name(data: [u8], layout: PeSymbolLayout, rva: u64) -> Option<SymbolName> {
@@ -84,11 +96,13 @@ priv fn pe_directory(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout, i
     let rva = number(data, at, 4, true)
     let size = number(data, at + 4, 4, true)
     if rva == 0 && size == 0 { return .None }
-    if rva == 0 || size < minimum { symbol_warning(mut scan, "Invalid PE import or export directory size."); return .None }
-    match pe_rva(data, layout, rva, minimum) {
-        .None => { symbol_warning(mut scan, "A PE import or export directory RVA has no file backing."); .None }
+    let label = if index == 5 { "base relocation" } else { "import or export" }
+    if rva == 0 || size < minimum { symbol_warning(mut scan, "Invalid PE ${label} directory size."); return .None }
+    let resolved = if index == 5 { pe_rva_resolve(data, layout, rva, minimum, true) } else { pe_rva(data, layout, rva, minimum) }
+    match resolved {
+        .None => { symbol_warning(mut scan, if index == 5 { "A PE base relocation directory RVA has no unambiguous file backing." } else { "A PE import or export directory RVA has no file backing." }); .None }
         .Some(span) => {
-            if size > span.length { symbol_warning(mut scan, "A PE import or export directory is truncated.") }
+            if size > span.length { symbol_warning(mut scan, "A PE ${label} directory is truncated.") }
             .Some(PeDirectory { rva: rva, size: size, offset: span.offset, length: std.num.min(size, span.length) })
         }
     }

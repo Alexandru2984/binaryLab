@@ -42,8 +42,19 @@ priv fn elf_symbol_target(data: [u8], layout: ElfSymbolLayout, section: u64, val
     FileSpan { offset: file_offset + relative, length: length }
 }
 
-priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayout, table_index: u64, dynamic: bool) -> bool {
+@derive(Copy)
+priv struct ElfTableInfo {
+    pub base: u64
+    pub stride: u64
+    pub count: u64
+    pub strings: FileSpan
+}
+
+priv fn elf_table_info(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayout, table_index: u64) -> Option<ElfTableInfo> {
+    if table_index >= layout.count { symbol_warning(mut scan, "An ELF symbol table index is out of range."); return .None }
     let section = layout.sections + table_index * layout.stride
+    let t = number(data, section + 4, 4, layout.little)
+    if t != 2 && t != 11 { symbol_warning(mut scan, "An ELF symbol table link references another section type."); return .None }
     let base = number(data, section + layout.file_at, layout.word, layout.little)
     let size = number(data, section + layout.size_at, layout.word, layout.little)
     let link_at = layout.size_at + layout.word
@@ -53,11 +64,11 @@ priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayo
     let link = number(data, section + link_at, 4, layout.little)
     if stride < minimum || link >= layout.count || !contains_range(data, base, size) {
         symbol_warning(mut scan, "An ELF symbol table has an invalid range, entry size or string table link.")
-        return false
+        return .None
     }
     if number(data, section + 8, layout.word, layout.little) & 2048 != 0 {
         symbol_warning(mut scan, "Compressed ELF symbol tables are not supported.")
-        return false
+        return .None
     }
     if size % stride != 0 { symbol_warning(mut scan, "An ELF symbol table contains a partial entry.") }
     let strings = layout.sections + link * layout.stride
@@ -66,9 +77,21 @@ priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayo
     if number(data, strings + 4, 4, layout.little) != 3 || !contains_range(data, strings_at, strings_size) ||
         number(data, strings + 8, layout.word, layout.little) & 2048 != 0 {
         symbol_warning(mut scan, "An ELF symbol table references an invalid or compressed string table.")
-        return false
+        return .None
     }
     let count = size / stride
+    .Some(ElfTableInfo { base: base, stride: stride, count: count, strings: FileSpan { offset: strings_at, length: strings_size } })
+}
+
+priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayout, table_index: u64, dynamic: bool) -> bool {
+    let table = match elf_table_info(mut scan, data, layout, table_index) { .Some(value) => value, .None => return false }
+    let base = table.base
+    let stride = table.stride
+    let count = table.count
+    let strings_at = table.strings.offset
+    let strings_size = table.strings.length
+    let wide = layout.word == 8
+    let link_at = layout.size_at + layout.word
     if count <= 1 { return false }
     let xindex = empty_span()
     let xindex_checked = false
@@ -135,15 +158,15 @@ priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayo
     false
 }
 
-priv fn elf_symbols(mut scan: SymbolScan, data: [u8]) {
+priv fn elf_section_layout(mut scan: SymbolScan, data: [u8]) -> Option<ElfSymbolLayout> {
     if data.len() < 16 || (data[4] != 1 && data[4] != 2) || (data[5] != 1 && data[5] != 2) {
         symbol_warning(mut scan, "Invalid ELF class or byte order.")
-        return
+        return .None
     }
     let wide = data[4] == 2
     let little = data[5] == 1
     let word = if wide { 8u64 } else { 4u64 }
-    if data.len() < (if wide { 64u64 } else { 52u64 }) { symbol_warning(mut scan, "Truncated ELF header."); return }
+    if data.len() < (if wide { 64u64 } else { 52u64 }) { symbol_warning(mut scan, "Truncated ELF header."); return .None }
     let shoff_at = 24 + 2 * word
     let tail = shoff_at + word
     let sections = number(data, shoff_at, word, little)
@@ -152,18 +175,22 @@ priv fn elf_symbols(mut scan: SymbolScan, data: [u8]) {
     let minimum = if wide { 64u64 } else { 40u64 }
     let file_at = 8 + 2 * word
     let size_at = file_at + word
-    if sections == 0 { symbol_warning(mut scan, "ELF has no section table; section-based symbols are unavailable."); return }
-    if stride < minimum || !contains_range(data, sections, minimum) { symbol_warning(mut scan, "Invalid ELF section table."); return }
+    if sections == 0 { symbol_warning(mut scan, "ELF has no section table."); return .None }
+    if stride < minimum || !contains_range(data, sections, minimum) { symbol_warning(mut scan, "Invalid ELF section table."); return .None }
     if count == 0 { count = number(data, sections + size_at, word, little) }
     let available = (data.len() - sections) / stride
     if count > available { symbol_warning(mut scan, "Truncated ELF section table."); count = available }
-    if count > SYMBOL_SECTION_LIMIT { symbol_warning(mut scan, "Only the first 4,096 ELF sections are searched for symbol tables.") }
-    let layout = ElfSymbolLayout {
+    if count > SYMBOL_SECTION_LIMIT { symbol_warning(mut scan, "Only the first 4,096 ELF sections are searched.") }
+    .Some(ElfSymbolLayout {
         little: little, word: word, file_type: number(data, 16, 2, little),
         sections: sections, stride: stride, count: count, file_at: file_at, size_at: size_at
-    }
-    for i in 0..std.num.min(count, SYMBOL_SECTION_LIMIT) {
-        let t = number(data, sections + i * stride + 4, 4, little)
+    })
+}
+
+priv fn elf_symbols(mut scan: SymbolScan, data: [u8]) {
+    let layout = match elf_section_layout(mut scan, data) { .Some(value) => value, .None => return }
+    for i in 0..std.num.min(layout.count, SYMBOL_SECTION_LIMIT) {
+        let t = number(data, layout.sections + i * layout.stride + 4, 4, layout.little)
         if (t == 2 || t == 11) && elf_symbol_table(mut scan, data, layout, i, t == 11) { return }
     }
 }

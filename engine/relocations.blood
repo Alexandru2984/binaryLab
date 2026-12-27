@@ -1,0 +1,109 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct RelocationEntry {
+    pub table: str
+    pub encoding: str
+    pub type_name: str
+    pub type_id: str
+    pub address: str
+    pub address_kind: str
+    pub target_section: str
+    pub symbol_index: str
+    pub symbol: str
+    pub addend: str
+    pub detail: str
+    pub record_offset: u64
+    pub record_length: u64
+    pub field_width: u64
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+@derive(std.Json)
+pub struct RelocationPage {
+    pub format: str
+    pub entries: Vec<RelocationEntry>
+    pub warnings: Vec<str>
+    pub next: u32
+}
+
+priv struct RelocationScan {
+    pub page: RelocationPage
+    pub parser: SymbolScan
+    pub from: u64
+    pub seen: u64
+    pub records: u64
+    pub query: str
+}
+
+priv fn relocation_warning(mut scan: RelocationScan, message: str) {
+    image_warning(mut scan.page.warnings, message)
+}
+
+priv fn relocation_record(mut scan: RelocationScan) -> bool {
+    if scan.records >= SYMBOL_SCAN_LIMIT {
+        relocation_warning(mut scan, "Only the first 131,072 encoded relocation records are scanned.")
+        return false
+    }
+    scan.records += 1
+    true
+}
+
+priv fn collect_relocation(mut scan: RelocationScan, move entry: RelocationEntry) -> bool {
+    if scan.seen >= SYMBOL_SCAN_LIMIT {
+        relocation_warning(mut scan, "Only the first 131,072 expanded relocations are scanned.")
+        return true
+    }
+    let position = scan.seen
+    scan.seen += 1
+    if position < scan.from { return false }
+    if scan.query != "" && !std.text.contains(entry.table, scan.query) && !std.text.contains(entry.type_name, scan.query) &&
+        !std.text.contains(entry.symbol, scan.query) && !std.text.contains(entry.address, scan.query) &&
+        !std.text.contains(entry.target_section, scan.query) && !std.text.contains(entry.encoding, scan.query) {
+        return false
+    }
+    if scan.page.entries.len() >= SYMBOL_PAGE_SIZE {
+        scan.page.next = position.to_u32()
+        return true
+    }
+    scan.page.entries.push(move entry)
+    false
+}
+
+priv fn relocation_signed(value: u64, width: u64) -> str {
+    let bits = width * 8
+    let extended = value
+    if bits < 64 && value & (1u64 << (bits - 1)) != 0 { extended |= std.u64.MAX << bits }
+    "${extended.to_i64()}"
+}
+
+pub fn inspect_relocations(data: [u8], from: u64, query: str) -> RelocationPage {
+    let scan = RelocationScan {
+        page: RelocationPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND },
+        parser: SymbolScan { page: SymbolPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND }, from: 0, seen: 0, category: 0, query: "" },
+        from: from, seen: 0, records: 0, query: query.clone()
+    }
+    if data.len() > MAX_FILE_BYTES || from > SYMBOL_SCAN_LIMIT || query.len() > 512 {
+        relocation_warning(mut scan, "Relocation scan settings exceed the supported limits.")
+    } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x7fELF") {
+        scan.page.format = "ELF"
+        elf_relocations(mut scan, data)
+    } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
+        scan.page.format = "PE"
+        pe_relocations(mut scan, data)
+    }
+    for i in 0..scan.parser.page.warnings.len() {
+        image_warning(mut scan.page.warnings, scan.parser.page.warnings[i])
+    }
+    scan.page
+}
+
+@export("bl_relocations") pub fn export_relocations(data: [u8], from: u32, query: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_relocations(data, from.to_u64(), std.text.from_utf8_lossy(query))
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

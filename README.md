@@ -1,6 +1,6 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping, relocation decoding and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
@@ -8,6 +8,7 @@ A browser-based binary inspector, hex editor, and binary comparison tool. The pa
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
 - Map ELF virtual addresses and PE virtual addresses/RVAs to file offsets in both directions. Inspect loadable ranges, permissions, entry points, zero-filled memory, raw padding and overlapping mappings.
+- Inspect ELF REL, RELA and packed RELR relocation sections and PE image base relocations. Filter by type, symbol, table or target address, and select encoded records or file-backed relocation locations.
 - Disassemble core WebAssembly function bodies, including private and imported functions in the catalog, custom function names, local declarations, instruction operands, nested control depth and direct function references. Select instruction bytes or navigate between functions.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
 - Search hexadecimal patterns or UTF-8 text in either loaded file, forwards or backwards. Hex patterns support whole-byte and nibble wildcards. Find all matches with exact counts, paginated results and byte previews.
@@ -59,6 +60,15 @@ All overlapping matches are displayed. A file-backed match highlights actual byt
 
 The Blood engine uses checked unsigned 64-bit arithmetic and hexadecimal strings to preserve exact address values across the WebAssembly boundary. Mapping is bounded to the first 512 ELF program headers or PE sections, plus PE image headers. It describes the on-disk declarations and does not simulate loading, relocation, ASLR or page-level protection. File edits and file replacement refresh the map.
 
+## Executable relocations
+
+Open **Structure → Relocations** for either file. Filter by a case-sensitive substring of the table, encoding, relocation type, symbol, target section or displayed address. Select a record to highlight its encoded bytes. A **Target** button selects a complete file-backed field when its width is known. A **Location** button selects the first byte for types whose field width is not decoded.
+
+- [ELF](https://gabi.xinuos.com/elf/06-reloc.html) supports section-backed REL, RELA and RELR tables in ELF32 and ELF64, in either byte order. RELA addends are signed decimal strings and REL/RELR addends are identified as implicit. RELR bitmap words expand to individual locations while retaining the original encoded word offset. Symbol names come from the linked symbol and string tables. Relocatable files use section-relative target offsets; linked images use the referenced section or declared PT_LOAD ranges. Mnemonics cover common x86, x86-64, ARM, AArch64, RISC-V and MIPS relocation identifiers from the ELF ABI constants, with numeric identifiers for unknown types. The MIPS64 compound operation fields and SPARC64 type-data field are displayed separately. Sectionless ELF dynamic tables and compressed relocation sections are outside this section-based inspector.
+- [PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-reloc-section-image-only) supports the image base relocation data directory, including ABSOLUTE padding entries, HIGH, LOW, HIGHLOW, paired HIGHADJ and DIR64 records, and machine-specific type labels. Entries show target RVAs and the paired signed low word for HIGHADJ. Ambiguous or missing file-backed targets cannot be selected.
+
+The decoder inspects records without applying relocations or executing a file. It bounds scans to the first 4,096 ELF sections, 131,072 encoded records and 131,072 expanded entries, in pages of 64 matching relocations. Malformed sections, relocation blocks and unresolved symbols are reported with warnings. Changes to either loaded file refresh the inspector.
+
 ## WebAssembly code
 
 Open **Structure → WASM code** for either file, or select **Open function** on a WebAssembly function entry in Symbols. The catalog displays function indices, type indices, import declarations and file-backed code bodies. Export names and the function-name subsection of the optional custom name section label functions. Filter by a case-sensitive substring of the displayed name or index.
@@ -108,6 +118,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
 - `engine/addresses.blood` — checked ELF and PE image ranges and bidirectional address resolution.
+- `engine/relocations.blood`, `engine/elf_relocations.blood`, `engine/pe_relocations.blood`, `engine/relocation_types.blood` — bounded relocation inspection and architecture-specific identifiers.
 - `engine/wasm_functions.blood`, `engine/wasm_code.blood`, `engine/wasm_opcodes.blood` — bounded function catalog, instruction decoding and opcode assignments.
 - `web/engine.js` — typed WebAssembly memory and ABI adapter.
 - `web/engine-worker.js` — persistent file buffers, serialized operations and bounded edit history.
@@ -115,6 +126,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `web/analysis.js` — entropy maps, byte frequencies, fingerprints and string navigation.
 - `web/symbols.js` — symbol filtering, pagination and navigation.
 - `web/addresses.js` — address lookups, image ranges and byte navigation.
+- `web/relocations.js` — relocation filtering, paging and byte navigation.
 - `web/wasm-code.js` — function catalog, instruction pages and direct function navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
 - `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.

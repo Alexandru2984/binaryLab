@@ -59,11 +59,15 @@ priv struct ImageRange {
     pub record: FileSpan
 }
 
-priv fn address_warning(mut scan: AddressScan, message: str) {
-    for i in 0..scan.report.warnings.len() {
-        if scan.report.warnings[i] == message { return }
+priv fn image_warning(mut warnings: Vec<str>, message: str) {
+    for i in 0..warnings.len() {
+        if warnings[i] == message { return }
     }
-    if scan.report.warnings.len() < 32 { scan.report.warnings.push(message.clone()) }
+    if warnings.len() < 32 { warnings.push(message.clone()) }
+}
+
+priv fn address_warning(mut scan: AddressScan, message: str) {
+    image_warning(mut scan.report.warnings, message)
 }
 
 // Check the inclusive last byte without overflowing an exclusive end address.
@@ -165,6 +169,18 @@ priv fn elf_address_map(mut scan: AddressScan, data: [u8]) {
     scan.report.supported = true
     let entry = number(data, 24, word, little)
     if entry != 0 { scan.report.entry_va = hex_value(entry, scan.width) }
+    let ranges = elf_load_ranges(data, word, little, mut scan.report.warnings)
+    for i in 0..ranges.len() {
+        address_region(mut scan, data, ranges[i])
+    }
+    if scan.report.regions.len() == 0 { address_warning(mut scan, "No usable ELF PT_LOAD ranges were found.") }
+}
+
+// Use the same bounded PT_LOAD declarations for address conversion and relocations.
+priv fn elf_load_ranges(data: [u8], word: u64, little: bool, mut warnings: Vec<str>) -> Vec<ImageRange> {
+    let ranges: Vec<ImageRange> = []
+    let wide = word == 8
+    let header = if wide { 64u64 } else { 52u64 }
     let phoff = number(data, 24 + word, word, little)
     let tail = 24 + 3 * word
     let stride = number(data, tail + 6, 2, little)
@@ -174,35 +190,35 @@ priv fn elf_address_map(mut scan: AddressScan, data: [u8]) {
         let shstride = number(data, tail + 10, 2, little)
         let shminimum = if wide { 64u64 } else { 40u64 }
         if shoff == 0 || shstride < shminimum || !contains_range(data, shoff, shminimum) {
-            address_warning(mut scan, "Extended ELF program header count has no valid section zero.")
-            return
+            image_warning(mut warnings, "Extended ELF program header count has no valid section zero.")
+            return ranges
         }
         count = number(data, shoff + 12 + 4 * word, 4, little)
     }
-    if count == 0 { address_warning(mut scan, "ELF image has no program headers."); return }
+    if count == 0 { image_warning(mut warnings, "ELF image has no program headers."); return ranges }
     if phoff < header || phoff > data.len() || stride < (if wide { 56u64 } else { 32u64 }) {
-        address_warning(mut scan, "Invalid ELF program header table.")
-        return
+        image_warning(mut warnings, "Invalid ELF program header table.")
+        return ranges
     }
     let available = (data.len() - phoff) / stride
-    if count > available { address_warning(mut scan, "ELF program header table is truncated.") }
-    if count > 512 { address_warning(mut scan, "Mapping is limited to the first 512 ELF program headers.") }
+    if count > available { image_warning(mut warnings, "ELF program header table is truncated.") }
+    if count > 512 { image_warning(mut warnings, "Mapping is limited to the first 512 ELF program headers.") }
     for i in 0..std.num.min(std.num.min(count, available), 512u64) {
         let p = phoff + i * stride
         if number(data, p, 4, little) != 1 { continue }
         let file_at = p + if wide { 8u64 } else { 4u64 }
         let filesz = number(data, file_at + word * 3, word, little)
         let memsz = number(data, file_at + word * 4, word, little)
-        if filesz > memsz { address_warning(mut scan, "An ELF PT_LOAD segment has file size greater than memory size."); continue }
+        if filesz > memsz { image_warning(mut warnings, "An ELF PT_LOAD segment has file size greater than memory size."); continue }
         let flags = number(data, p + if wide { 4u64 } else { 24u64 }, 4, little)
-        address_region(mut scan, data, ImageRange {
+        ranges.push(ImageRange {
             name: "LOAD #${i}", permissions: address_permissions(flags & 4 != 0, flags & 2 != 0, flags & 1 != 0),
             va: number(data, file_at + word, word, little), rva: 0,
             memory_size: memsz, raw_offset: number(data, file_at, word, little), raw_size: filesz, raw_valid: true,
             record: FileSpan { offset: p, length: stride }
         })
     }
-    if scan.report.regions.len() == 0 { address_warning(mut scan, "No usable ELF PT_LOAD ranges were found.") }
+    ranges
 }
 
 priv fn pe_address_region(mut scan: AddressScan, data: [u8], mut range: ImageRange, base: u64, image_size: u64) {

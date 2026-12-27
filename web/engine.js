@@ -152,6 +152,26 @@ export class BinaryEngine {
         }
     }
 
+    relocations(buffer, { from = 0, query = '' } = {}) {
+        if (!Number.isInteger(from) || from < 0 || from > 131072 || typeof query !== 'string') {
+            throw new Error('Invalid relocation scan settings.');
+        }
+        const bytes = new TextEncoder().encode(query);
+        if (bytes.length > 512) throw new Error('Relocation filters are limited to 512 UTF-8 bytes.');
+        const filter = this.upload(bytes);
+        let output;
+        try {
+            output = this.allocate(512 * 1024);
+            const size = this.exports.bl_relocations(buffer.ptr, buffer.length, from, filter.ptr, filter.length,
+                output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The relocation report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(filter);
+        }
+    }
+
     addressMap(buffer, { mode = 'none', value = 0n } = {}) {
         const modes = { none: 0, va: 1, rva: 2, offset: 3 };
         if (!Object.hasOwn(modes, mode) || typeof value !== 'bigint' || value < 0n || value > 0xffffffffffffffffn) {

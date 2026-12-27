@@ -362,3 +362,77 @@ export function peAddressFixture(wide = true) {
     }
     return { bytes, base, table };
 }
+
+export function elfRelocationFixture(wide = true, little = true, relocatable = true, count = 70) {
+    const bytes = Buffer.alloc(12288);
+    elfSymbolFixture(wide, little, relocatable).copy(bytes);
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const word = wide ? 8 : 4;
+    const stride = wide ? 64 : 40;
+    const base = relocatable ? 0n : 0x1000n;
+    const names = Buffer.from('\0.text\0.rel.text\0.rela.text\0.relr.dyn\0.shstrtab\0');
+    const write = (at, value, width) => {
+        if (width === 8) v.setBigUint64(at, BigInt.asUintN(64, BigInt(value)), little);
+        else if (width === 4) v.setUint32(at, Number(BigInt.asUintN(32, BigInt(value))), little);
+        else v.setUint16(at, Number(value), little);
+    };
+    write(24 + 3 * word + 12, 12, 2);
+    write(24 + 3 * word + 14, 11, 2);
+    const section = (index, type, name, offset, size, link, target, entrySize) => {
+        const s = 64 + index * stride;
+        write(s, names.indexOf(Buffer.from(name)), 4);
+        write(s + 4, type, 4);
+        write(s + 8 + word * 2, offset, word);
+        write(s + 8 + word * 3, size, word);
+        write(s + 8 + word * 4, link, 4);
+        write(s + 12 + word * 4, target, 4);
+        write(s + 16 + word * 5, entrySize, word);
+    };
+    write(64 + stride, 1, 4);
+    section(8, 9, '.rel.text', 2048, count * word * 2, 3, 1, word * 2);
+    section(9, 4, '.rela.text', 4096, 3 * word * 3, 3, 1, word * 3);
+    if (!relocatable) section(10, 19, '.relr.dyn', 6144, 3 * word, 0, 1, word);
+    section(11, 3, '.shstrtab', 8192, names.length, 0, 0, 0);
+    bytes.set(names, 8192);
+    const info = (symbol, type) => BigInt(symbol) << BigInt(wide ? 32 : 8) | BigInt(type);
+    for (let i = 0; i < count; i++) {
+        const at = 2048 + i * word * 2;
+        write(at, base + BigInt(i % 12 * 4), word);
+        write(at + word, info(i % 2 + 1, 2), word);
+    }
+    const addends = [-7n, wide ? -0x8000000000000000n : -0x80000000n, wide ? 0x7fffffffffffffffn : 0x7fffffffn];
+    const types = [1, 1, wide ? 0x1234 : 0xfe];
+    for (let i = 0; i < 3; i++) {
+        const at = 4096 + i * word * 3;
+        write(at, base + BigInt(i * 8 + 4), word);
+        write(at + word, info(i + 1, types[i]), word);
+        write(at + 2 * word, addends[i], word);
+    }
+    if (!relocatable) {
+        write(6144, base, word);
+        write(6144 + word, 0b1011, word);
+        write(6144 + 2 * word, base + 0x30n, word);
+    }
+    return { bytes, word, stride, base };
+}
+
+export function peRelocationFixture(wide = true, count = 4) {
+    const fixture = peAddressFixture(wide);
+    const { bytes } = fixture;
+    const dir = 88 + (wide ? 112 : 96) + 5 * 8;
+    const kind = wide ? 10 : 3;
+    const entries = Array.from({ length: count }, (_, i) => kind << 12 | 0x10 + i % 8 * 4);
+    entries.push(0x4018, 0xfffe, 0x1020, 0);
+    if (entries.length % 2) entries.push(0);
+    const length = 8 + entries.length * 2;
+    bytes.writeUInt32LE(0x2000, dir);
+    bytes.writeUInt32LE(length + 12, dir + 4);
+    bytes.writeUInt32LE(0x1000, 0x300);
+    bytes.writeUInt32LE(length, 0x304);
+    entries.forEach((value, i) => bytes.writeUInt16LE(value, 0x308 + i * 2));
+    bytes.writeUInt32LE(0x3000, 0x300 + length);
+    bytes.writeUInt32LE(12, 0x304 + length);
+    bytes.writeUInt16LE(kind << 12 | 0x8, 0x308 + length);
+    bytes.writeUInt16LE(0, 0x30a + length);
+    return { ...fixture, directory: dir, blockLength: length };
+}

@@ -255,3 +255,11 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .address-ranges > summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 6px 0; }
 .address-region { border-bottom: 1px solid var(--line); }
 .address-region .address-region-record { border-bottom: 0; padding-bottom: 2px; }
+
+#relocation-status.error { color: var(--danger); }
+#relocation-page { color: var(--muted); font: 11px var(--mono); text-align: center; }
+.relocation-entry { border-bottom: 1px solid var(--line); padding-bottom: 9px; }
+.relocation-entry .relocation-record { border-bottom: 0; gap: 5px; }
+.relocation-record .relocation-symbol { color: var(--accent); }
+.relocation-target { max-width: 100%; font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; }
+.relocation-unavailable { color: var(--muted); font-size: 11px; margin: 0; }

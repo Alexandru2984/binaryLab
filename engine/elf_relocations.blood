@@ -1,0 +1,251 @@
+namespace binarylab
+
+priv struct ElfRelocTable {
+    pub name: str
+    pub encoding: u64
+    pub target_index: u64
+    pub target_name: str
+    pub symbols: Option<ElfTableInfo>
+    pub base: u64
+    pub stride: u64
+    pub count: u64
+}
+
+priv fn elf_reloc_names(data: [u8], layout: ElfSymbolLayout) -> FileSpan {
+    let index = number(data, 24 + 3 * layout.word + 14, 2, layout.little)
+    if index == 65535 { index = number(data, layout.sections + layout.size_at + layout.word, 4, layout.little) }
+    if index == 0 || index >= layout.count { return empty_span() }
+    let s = layout.sections + index * layout.stride
+    if number(data, s + 4, 4, layout.little) != 3 || number(data, s + 8, layout.word, layout.little) & 2048 != 0 {
+        return empty_span()
+    }
+    let offset = number(data, s + layout.file_at, layout.word, layout.little)
+    let size = number(data, s + layout.size_at, layout.word, layout.little)
+    if !contains_range(data, offset, size) { return empty_span() }
+    FileSpan { offset: offset, length: size }
+}
+
+priv fn elf_reloc_section_name(data: [u8], layout: ElfSymbolLayout, names: FileSpan, index: u64) -> str {
+    if index >= layout.count { return "Section #${index}" }
+    let at = number(data, layout.sections + index * layout.stride, 4, layout.little)
+    if at < names.length {
+        match symbol_name(data, names.offset + at, names.length - at) {
+            .Some(name) => { if name.text != "" { return name.text } },
+            .None => {}
+        }
+    }
+    "Section #${index}"
+}
+
+priv fn elf_reloc_symbol(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, names: FileSpan, table: Option<ElfTableInfo>, index: u64) -> str {
+    if index == 0 { return "" }
+    let symbols = match table { .Some(value) => value, .None => return "" }
+    if index >= symbols.count { relocation_warning(mut scan, "An ELF relocation references a symbol outside its linked table."); return "" }
+    let at = symbols.base + index * symbols.stride
+    let name = number(data, at, 4, layout.little)
+    if name == 0 {
+        let info = at + if layout.word == 8 { 4u64 } else { 12u64 }
+        let section = number(data, info + 2, 2, layout.little)
+        if data[info] & 15 == 3 && section > 0 && section < 65280 && section < layout.count {
+            return elf_reloc_section_name(data, layout, names, section)
+        }
+        return ""
+    }
+    if name < symbols.strings.length {
+        match symbol_name(data, symbols.strings.offset + name, symbols.strings.length - name) {
+            .Some(value) => return value.text,
+            .None => {}
+        }
+    }
+    relocation_warning(mut scan, "An ELF relocation references an invalid symbol name.")
+    ""
+}
+
+// Widths are only returned for relocation types with an unambiguous storage size.
+priv fn elf_reloc_width(machine: u64, code: u64, word: u64) -> u64 {
+    match machine {
+        62 => match code {
+            1 | 16 | 17 | 18 | 24 | 25 | 27 | 28 | 29 | 30 | 31 | 33 | 38 => 8,
+            6 | 7 | 8 | 37 => word,
+            2 | 3 | 4 | 9 | 10 | 11 | 19 | 20 | 21 | 22 | 23 | 26 | 32 | 34 | 41 | 42 => 4,
+            12 | 13 => 2, 14 | 15 => 1, _ => 0
+        },
+        3 => match code { 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 10 | 11 | 38 | 42 | 43 => 4, 20 | 21 => 2, 22 | 23 => 1, _ => 0 },
+        183 => match code { 257 | 260 | 1025 | 1026 | 1027 | 1032 => 8, 1 | 258 | 261 => 4, 259 | 262 => 2, _ => 0 },
+        40 => match code { 2 | 3 | 21 | 22 | 23 => 4, 5 => 2, 8 => 1, _ => 0 },
+        243 => match code { 1 => 4, 2 => 8, 3 | 5 => word, _ => 0 },
+        _ => 0
+    }
+}
+
+priv fn elf_reloc_target(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], section: u64, address: u64, width: u64) -> FileSpan {
+    let limit = if layout.word == 8 { std.u64.MAX } else { 4294967295u64 }
+    if !address_fits(address, width, limit) { return empty_span() }
+    if layout.file_type == 1 || section != 0 {
+        let target = elf_symbol_target(data, layout, section, section < layout.count, address, width, 0)
+        if layout.file_type == 1 || target.length != 0 { return target }
+        // An explicit section target must stay within its declared section.
+        return empty_span()
+    }
+    if layout.file_type != 2 && layout.file_type != 3 { return empty_span() }
+    let target = empty_span()
+    for i in 0..loads.len() {
+        let load = loads[i]
+        if !address_fits(load.va, load.memory_size, limit) || address < load.va { continue }
+        let delta = address - load.va
+        if delta >= load.raw_size || width > load.raw_size - delta || load.raw_offset > data.len() || delta > data.len() - load.raw_offset { continue }
+        let offset = load.raw_offset + delta
+        if !contains_range(data, offset, width) { continue }
+        if target.length != 0 && target.offset != offset {
+            relocation_warning(mut scan, "An ELF relocation location has conflicting PT_LOAD mappings.")
+            return empty_span()
+        }
+        target = FileSpan { offset: offset, length: width }
+    }
+    target
+}
+
+priv fn elf_reloc_entry(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], names: FileSpan, table: ElfRelocTable, machine: u64, at: u64) -> bool {
+    if scan.seen < scan.from { scan.seen += 1; return false }
+    let word = layout.word
+    let address = number(data, at, word, layout.little)
+    let info = number(data, at + word, word, layout.little)
+    let index = if word == 8 { info >> 32 } else { info >> 8 }
+    let code = if word == 8 { info & 4294967295 } else { info & 255 }
+    let detail = ""
+    let compound = false
+    if word == 8 && machine == 8 {
+        // MIPS64 encodes the symbol and three operation bytes separately in both byte orders.
+        index = number(data, at + word, 4, layout.little)
+        code = data[at + word + 7].to_u64()
+        let special = data[at + word + 4]
+        let third = data[at + word + 5]
+        let second = data[at + word + 6]
+        compound = second != 0 || third != 0
+        detail = "Type2 ${second} · Type3 ${third} · Special symbol ${special}"
+    } else if word == 8 && machine == 43 {
+        detail = "Type data ${hex_value(code >> 8, 6)}"
+        code &= 255
+    }
+    let name = elf_relocation_name(machine, code)
+    let symbol = elf_reloc_symbol(mut scan, data, layout, names, table.symbols, index)
+    let field_width = elf_reloc_width(machine, code, word)
+    let width = if field_width == 0 { 1u64 } else { field_width }
+    let target = empty_span()
+    if name != "R_386_NONE" && name != "R_X86_64_NONE" && name != "R_ARM_NONE" && name != "R_AARCH64_NONE" && name != "R_RISCV_NONE" &&
+        (name != "R_MIPS_NONE" || compound) {
+        target = elf_reloc_target(mut scan, data, layout, loads, table.target_index, address, width)
+    }
+    collect_relocation(mut scan, RelocationEntry {
+        table: table.name.clone(), encoding: if table.encoding == 4 { "RELA" } else { "REL" }, type_name: name, type_id: "${code}",
+        address: hex_value(address, word * 2), address_kind: if layout.file_type == 1 { "Section offset" } else { "VA" },
+        target_section: table.target_name.clone(), symbol_index: "${index}", symbol: symbol,
+        addend: if table.encoding == 4 { relocation_signed(number(data, at + word * 2, word, layout.little), word) } else { "Implicit" },
+        detail: detail, record_offset: at, record_length: table.stride, field_width: field_width,
+        target_offset: target.offset, target_length: target.length
+    })
+}
+
+priv fn elf_relr_entry(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], table: ElfRelocTable, address: u64, at: u64, detail: str) -> bool {
+    if scan.seen < scan.from { scan.seen += 1; return false }
+    let target = elf_reloc_target(mut scan, data, layout, loads, table.target_index, address, layout.word)
+    collect_relocation(mut scan, RelocationEntry {
+        table: table.name.clone(), encoding: "RELR", type_name: "RELR_RELATIVE", type_id: "",
+        address: hex_value(address, layout.word * 2), address_kind: if layout.file_type == 1 { "Section offset" } else { "VA" },
+        target_section: table.target_name.clone(), symbol_index: "", symbol: "", addend: "Implicit", detail: detail.clone(),
+        record_offset: at, record_length: table.stride, field_width: layout.word,
+        target_offset: target.offset, target_length: target.length
+    })
+}
+
+priv fn elf_relr_table(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], table: ElfRelocTable) -> bool {
+    let word = layout.word
+    let limit = if word == 8 { std.u64.MAX } else { 4294967295u64 }
+    let base: u64 = 0
+    let initialized = false
+    for i in 0..table.count {
+        if !relocation_record(mut scan) { return true }
+        let at = table.base + i * table.stride
+        let value = number(data, at, word, layout.little)
+        if value & 1 == 0 {
+            if !address_fits(value, word, limit) {
+                relocation_warning(mut scan, "An ELF RELR address exceeds its address space.")
+                return false
+            }
+            if elf_relr_entry(mut scan, data, layout, loads, table, value, at, "Address word") { return true }
+            initialized = address_fits(value, word + 1, limit)
+            if initialized { base = value + word }
+        } else {
+            let advance = word * (word * 8 - 1)
+            if !initialized || !address_fits(base, advance, limit) {
+                relocation_warning(mut scan, "An ELF RELR bitmap has no valid preceding address or overflows.")
+                return false
+            }
+            let bitmap = value >> 1
+            let bit: u64 = 0
+            while bitmap != 0 {
+                if bitmap & 1 != 0 {
+                    if elf_relr_entry(mut scan, data, layout, loads, table, base + bit * word, at, "Bitmap bit ${bit + 1}") { return true }
+                }
+                bitmap >>= 1
+                bit += 1
+            }
+            initialized = address_fits(base, advance + 1, limit)
+            if initialized { base += advance }
+        }
+    }
+    false
+}
+
+priv fn elf_relocations(mut scan: RelocationScan, data: [u8]) {
+    let layout = match elf_section_layout(mut scan.parser, data) {
+        .Some(value) => value,
+        .None => {
+            relocation_warning(mut scan, "Section-based ELF relocations require a section table.")
+            return
+        }
+    }
+    let machine = number(data, 18, 2, layout.little)
+    let names = elf_reloc_names(data, layout)
+    let loads: Vec<ImageRange> = []
+    if (layout.file_type == 2 || layout.file_type == 3) && number(data, 24 + layout.word, layout.word, layout.little) != 0 {
+        loads = elf_load_ranges(data, layout.word, layout.little, mut scan.page.warnings)
+    }
+    for i in 0..std.num.min(layout.count, SYMBOL_SECTION_LIMIT) {
+        let s = layout.sections + i * layout.stride
+        let encoding = number(data, s + 4, 4, layout.little)
+        if encoding != 4 && encoding != 9 && encoding != 19 { continue }
+        if number(data, s + 8, layout.word, layout.little) & 2048 != 0 {
+            relocation_warning(mut scan, "Compressed ELF relocation tables are unsupported.")
+            continue
+        }
+        let base = number(data, s + layout.file_at, layout.word, layout.little)
+        let size = number(data, s + layout.size_at, layout.word, layout.little)
+        let link_at = s + layout.size_at + layout.word
+        let stride = number(data, link_at + 8 + layout.word, layout.word, layout.little)
+        let minimum = layout.word * if encoding == 4 { 3u64 } else if encoding == 9 { 2u64 } else { 1u64 }
+        if stride < minimum || (encoding == 19 && stride != minimum) || !contains_range(data, base, size) {
+            relocation_warning(mut scan, "An ELF relocation section has an invalid range or entry size.")
+            continue
+        }
+        if size % stride != 0 { relocation_warning(mut scan, "An ELF relocation section contains a partial entry.") }
+        let target = number(data, link_at + 4, 4, layout.little)
+        if target >= layout.count || (layout.file_type == 1 && target == 0) {
+            relocation_warning(mut scan, "An ELF relocation section has an invalid target section index.")
+        }
+        let symbols: Option<ElfTableInfo> = .None
+        if encoding != 19 { symbols = elf_table_info(mut scan.parser, data, layout, number(data, link_at, 4, layout.little)) }
+        let table = ElfRelocTable {
+            name: elf_reloc_section_name(data, layout, names, i), encoding: encoding,
+            target_index: target, target_name: if target == 0 { "" } else { elf_reloc_section_name(data, layout, names, target) },
+            symbols: symbols, base: base, stride: stride, count: size / stride
+        }
+        if encoding == 19 {
+            if elf_relr_table(mut scan, data, layout, loads[..], table) { return }
+        } else {
+            for j in 0..table.count {
+                if !relocation_record(mut scan) || elf_reloc_entry(mut scan, data, layout, loads[..], names, table, machine, base + j * stride) { return }
+            }
+        }
+    }
+}

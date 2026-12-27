@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, BPS patches and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, relocations, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -655,6 +655,45 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     await resolveAddress('offset', '0x410', 'No mapped range contains this value.');
     await resolveAddress('rva', '0x2100', '1 matching range');
     await page.locator('#address-results').getByText('Zero-filled memory', { exact: true }).waitFor();
+    const relocationImage = elfRelocationFixture(true, true, false);
+    await page.locator('#file').setInputFiles({ name: 'relocations.elf', mimeType: 'application/octet-stream', buffer: relocationImage.bytes });
+    await page.locator('#file-name').getByText('relocations.elf', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Relocations', exact: true }).click();
+    await page.locator('#relocation-status').getByText('64 relocations · more results available').waitFor();
+    await page.locator('#relocation-next').click();
+    await page.locator('#relocation-status').getByText('13 relocations · end of results').waitFor();
+    assert.equal(await page.locator('#relocation-next').isDisabled(), true);
+    await page.locator('#relocation-previous').click();
+    await page.locator('#relocation-status').getByText('64 relocations · more results available').waitFor();
+
+    async function filterRelocations(value, message) {
+        await page.locator('#relocation-query').fill(value);
+        await page.locator('#relocation-filter').click();
+        await page.locator('#relocation-status').getByText(message, { exact: true }).waitFor();
+    }
+    await filterRelocations('.rela.text', '3 relocations · end of results');
+    const relative = page.locator('.relocation-entry').filter({ has: page.getByText('Addend -7', { exact: true }) });
+    await relative.locator('.relocation-record').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00001000'));
+    await relative.locator('.relocation-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00000404'));
+    await filterRelocations('RELR', '4 relocations · end of results');
+    await page.locator('#relocation-results').getByText('Bitmap bit 3', { exact: true }).waitFor();
+
+    const peRelocations = peRelocationFixture(true, 70);
+    await page.locator('#comparison-file').setInputFiles({ name: 'relocations.exe', mimeType: 'application/octet-stream', buffer: peRelocations.bytes });
+    await page.locator('#comparison-name').getByText('relocations.exe', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await filterRelocations('HIGHADJ', '1 relocation · end of results');
+    await page.locator('#relocation-results').getByText('Addend -2', { exact: true }).waitFor();
+    await page.locator('.relocation-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x00000218'));
+    await filterRelocations('DIR64', '64 relocations · more results available');
+    await page.locator('#relocation-next').click();
+    await page.locator('#relocation-status').getByText('7 relocations · end of results').waitFor();
+    await page.locator('#relocation-results').getByText('Target bytes unavailable', { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);

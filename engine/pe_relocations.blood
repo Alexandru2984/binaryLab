@@ -1,0 +1,91 @@
+namespace binarylab
+
+priv fn pe_reloc_name(machine: u64, code: u64) -> str {
+    let riscv = machine == 0x5032 || machine == 0x5064 || machine == 0x5128
+    let mips = machine == 0x166 || machine == 0x266 || machine == 0x366 || machine == 0x466
+    let arm = machine == 0x1c0 || machine == 0x1c2 || machine == 0x1c4
+    match code {
+        0 => "ABSOLUTE", 1 => "HIGH", 2 => "LOW", 3 => "HIGHLOW", 4 => "HIGHADJ", 10 => "DIR64",
+        5 => { if riscv { "RISCV_HIGH20" } else if arm { "ARM_MOV32" } else if mips { "MIPS_JMPADDR" } else { "Type 5" } },
+        7 => { if riscv { "RISCV_LOW12I" } else if arm { "THUMB_MOV32" } else { "Type 7" } },
+        8 => { if riscv { "RISCV_LOW12S" } else if machine == 0x6232 { "LOONGARCH32_MARK_LA" } else if machine == 0x6264 { "LOONGARCH64_MARK_LA" } else { "Type 8" } },
+        9 => { if mips { "MIPS_JMPADDR16" } else { "Type 9" } },
+        _ => "Type ${code}"
+    }
+}
+
+priv fn pe_reloc_width(name: str) -> u64 {
+    match name {
+        "HIGH" | "LOW" | "HIGHADJ" => 2,
+        "HIGHLOW" | "RISCV_HIGH20" | "RISCV_LOW12I" | "RISCV_LOW12S" | "MIPS_JMPADDR" => 4,
+        "DIR64" | "ARM_MOV32" | "THUMB_MOV32" => 8,
+        _ => 0
+    }
+}
+
+priv fn pe_relocations(mut scan: RelocationScan, data: [u8]) {
+    let layout = match pe_symbol_layout(mut scan.parser, data) { .Some(value) => value, .None => return }
+    let directory = match pe_directory(mut scan.parser, data, layout, 5, 8) { .Some(value) => value, .None => return }
+    if !address_fits(directory.rva, directory.size, 4294967295) {
+        relocation_warning(mut scan, "PE base relocation directory exceeds the RVA address space.")
+        return
+    }
+    let machine = number(data, number(data, 60, 4, true) + 4, 2, true)
+    let cursor = directory.offset
+    let end = cursor + directory.length
+    let blocks: u64 = 0
+    while cursor < end && blocks < SYMBOL_SCAN_LIMIT {
+        if end - cursor < 8 { relocation_warning(mut scan, "Truncated PE base relocation block header."); return }
+        let page = number(data, cursor, 4, true)
+        let length = number(data, cursor + 4, 4, true)
+        if length < 8 || length % 2 != 0 || length > end - cursor {
+            relocation_warning(mut scan, "Invalid or truncated PE base relocation block size.")
+            return
+        }
+        if length % 4 != 0 { relocation_warning(mut scan, "A PE relocation block is not padded to a 4-byte boundary.") }
+        if page & 4095 != 0 { relocation_warning(mut scan, "A PE relocation block page RVA is not 4 KiB aligned.") }
+        let at = cursor + 8
+        let stop = cursor + length
+        while at < stop {
+            if !relocation_record(mut scan) { return }
+            let start = at
+            let packed = number(data, at, 2, true)
+            at += 2
+            let code = packed >> 12
+            let rva = page + (packed & 4095)
+            let name = pe_reloc_name(machine, code)
+            let field_width = pe_reloc_width(name)
+            let addend = ""
+            let detail = "Page ${hex_value(page, 8)}"
+            if code == 4 {
+                if stop - at < 2 { relocation_warning(mut scan, "A PE HIGHADJ relocation is missing its paired slot."); return }
+                if !relocation_record(mut scan) { return }
+                addend = relocation_signed(number(data, at, 2, true), 2)
+                detail.push(" · HIGHADJ paired low word")
+                at += 2
+            }
+            if scan.seen < scan.from { scan.seen += 1; continue }
+            if code == 0 { detail.push(" · Padding") }
+            let target = empty_span()
+            let width = if field_width == 0 { 1u64 } else { field_width }
+            let address = if rva <= 4294967295 { hex_value(rva, 8) } else { hex_value(rva, 16) }
+            if !address_fits(rva, width, 4294967295) {
+                relocation_warning(mut scan, "A PE base relocation target exceeds the RVA address space.")
+            } else if code != 0 {
+                match pe_rva_resolve(data, layout, rva, width, true) {
+                    .Some(span) => { target = FileSpan { offset: span.offset, length: width } },
+                    .None => {}
+                }
+            }
+            if collect_relocation(mut scan, RelocationEntry {
+                table: "Base relocations", encoding: "BASE", type_name: name, type_id: "${code}",
+                address: address, address_kind: "RVA", target_section: "", symbol_index: "", symbol: "",
+                addend: addend, detail: detail, record_offset: start, record_length: at - start, field_width: field_width,
+                target_offset: target.offset, target_length: target.length
+            }) { return }
+        }
+        cursor = stop
+        blocks += 1
+    }
+    if cursor < end { relocation_warning(mut scan, "Only the first 131,072 PE relocation blocks are scanned.") }
+}

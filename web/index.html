@@ -66,7 +66,7 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -111,6 +111,16 @@
                 <summary id="address-range-summary">Mapped ranges</summary>
                 <div id="address-regions"></div>
               </details>
+            </div>
+            <div id="structure-relocations" hidden>
+              <form id="relocation-form" class="strings-form">
+                <label for="relocation-query">Contains</label><input id="relocation-query" maxlength="128" placeholder="Type, symbol, table or address" spellcheck="false">
+                <button id="relocation-filter" class="button compact primary" type="submit">Filter relocations</button>
+              </form>
+              <p id="relocation-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="relocation-warnings"></div>
+              <div id="relocation-results"></div>
+              <div class="strings-pages"><button id="relocation-previous" class="button compact" disabled>‹ Previous</button><span id="relocation-page"></span><button id="relocation-next" class="button compact" disabled>Next ›</button></div>
             </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>
