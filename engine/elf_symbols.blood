@@ -83,13 +83,32 @@ priv fn elf_table_info(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayout
     .Some(ElfTableInfo { base: base, stride: stride, count: count, strings: FileSpan { offset: strings_at, length: strings_size } })
 }
 
+priv fn elf_read_symbol_name(mut scan: SymbolScan, data: [u8], strings: FileSpan, index: u64) -> str {
+    if index == 0 { return "(unnamed)" }
+    if index >= strings.length {
+        symbol_warning(mut scan, "An ELF symbol name offset is outside its string table.")
+        return "(invalid name)"
+    }
+    match symbol_name(data, strings.offset + index, strings.length - index) {
+        .Some(found) => found.text,
+        .None => {
+            symbol_warning(mut scan, "An ELF symbol name is not terminated within its string table.")
+            "(invalid name)"
+        }
+    }
+}
+
+priv fn elf_symbol_category(dynamic: bool, raw_section: u64, bind: u8, visibility: u8) -> u32 {
+    if dynamic && raw_section == 0 { 1 }
+    else if dynamic && (bind == 1 || bind == 2 || bind == 10) && (visibility == 0 || visibility == 3) { 2 }
+    else { 3 }
+}
+
 priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayout, table_index: u64, dynamic: bool) -> bool {
     let table = match elf_table_info(mut scan, data, layout, table_index) { .Some(value) => value, .None => return false }
     let base = table.base
     let stride = table.stride
     let count = table.count
-    let strings_at = table.strings.offset
-    let strings_size = table.strings.length
     let wide = layout.word == 8
     let link_at = layout.size_at + layout.word
     if count <= 1 { return false }
@@ -134,18 +153,8 @@ priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayo
         let value_at = at + if wide { 8u64 } else { 4u64 }
         let value = number(data, value_at, layout.word, layout.little)
         let symbol_size = number(data, value_at + layout.word, layout.word, layout.little)
-        let name = "(unnamed)"
-        if name_index != 0 {
-            if name_index < strings_size {
-                match symbol_name(data, strings_at + name_index, strings_size - name_index) {
-                    .Some(found) => { name = found.text }
-                    .None => { name = "(invalid name)"; symbol_warning(mut scan, "An ELF symbol name is not terminated within its string table.") }
-                }
-            } else { name = "(invalid name)"; symbol_warning(mut scan, "An ELF symbol name offset is outside its string table.") }
-        }
-        let category = 3u32
-        if dynamic && raw_section == 0 { category = 1 }
-        else if dynamic && (bind == 1 || bind == 2 || bind == 10) && (visibility == 0 || visibility == 3) { category = 2 }
+        let name = elf_read_symbol_name(mut scan, data, table.strings, name_index)
+        let category = elf_symbol_category(dynamic, raw_section, bind, visibility)
         let section_label = if raw_section == 0 { "Undefined" } else if raw_section == 65521 { "Absolute" } else if raw_section == 65522 { "Common" } else { "Section ${actual_section}" }
         let target = elf_symbol_target(data, layout, actual_section, valid_section, value, symbol_size, kind)
         if collect_symbol(mut scan, SymbolEntry {
@@ -175,7 +184,7 @@ priv fn elf_section_layout(mut scan: SymbolScan, data: [u8]) -> Option<ElfSymbol
     let minimum = if wide { 64u64 } else { 40u64 }
     let file_at = 8 + 2 * word
     let size_at = file_at + word
-    if sections == 0 { symbol_warning(mut scan, "ELF has no section table."); return .None }
+    if sections == 0 { return .None }
     if stride < minimum || !contains_range(data, sections, minimum) { symbol_warning(mut scan, "Invalid ELF section table."); return .None }
     if count == 0 { count = number(data, sections + size_at, word, little) }
     let available = (data.len() - sections) / stride
@@ -188,7 +197,11 @@ priv fn elf_section_layout(mut scan: SymbolScan, data: [u8]) -> Option<ElfSymbol
 }
 
 priv fn elf_symbols(mut scan: SymbolScan, data: [u8]) {
-    let layout = match elf_section_layout(mut scan, data) { .Some(value) => value, .None => return }
+    let layout = match elf_section_layout(mut scan, data) {
+        .Some(value) => value,
+        .None => { elf_dynamic_symbols(mut scan, data); return }
+    }
+    if layout.count == 0 { elf_dynamic_symbols(mut scan, data); return }
     for i in 0..std.num.min(layout.count, SYMBOL_SECTION_LIMIT) {
         let t = number(data, layout.sections + i * layout.stride + 4, 4, layout.little)
         if (t == 2 || t == 11) && elf_symbol_table(mut scan, data, layout, i, t == 11) { return }

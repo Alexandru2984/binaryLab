@@ -1,0 +1,113 @@
+namespace binarylab
+
+priv struct DynamicRelocRange {
+    pub name: str
+    pub encoding: u64
+    pub span: FileSpan
+    pub stride: u64
+}
+
+// A PLT relocation range may overlap the regular dynamic table. Subtract
+// previously decoded, entry-aligned ranges without guessing on conflicts.
+priv fn append_dynamic_reloc(mut dynamic: ElfDynamic, mut ranges: Vec<DynamicRelocRange>, candidate: DynamicRelocRange) {
+    let fragments: Vec<FileSpan> = [candidate.span]
+    for i in 0..ranges.len() {
+        let prior = ranges[i]
+        let remaining: Vec<FileSpan> = []
+        let prior_end = prior.span.offset + prior.span.length
+        for j in 0..fragments.len() {
+            let part = fragments[j]
+            let end = part.offset + part.length
+            let start_overlap = std.num.max(part.offset, prior.span.offset)
+            let end_overlap = std.num.min(end, prior_end)
+            if start_overlap >= end_overlap { remaining.push(part); continue }
+            if candidate.encoding != prior.encoding || candidate.stride != prior.stride ||
+                (start_overlap - part.offset) % candidate.stride != 0 ||
+                (start_overlap - prior.span.offset) % prior.stride != 0 ||
+                (end_overlap - start_overlap) % candidate.stride != 0 {
+                dynamic_warning(mut dynamic, "Overlapping dynamic relocation tables have conflicting record layouts.")
+                return
+            }
+            if part.offset < start_overlap { remaining.push(FileSpan { offset: part.offset, length: start_overlap - part.offset }) }
+            if end_overlap < end { remaining.push(FileSpan { offset: end_overlap, length: end - end_overlap }) }
+        }
+        fragments = remaining
+    }
+    for i in 0..fragments.len() {
+        ranges.push(DynamicRelocRange { name: candidate.name.clone(), encoding: candidate.encoding, span: fragments[i], stride: candidate.stride })
+    }
+}
+
+priv fn dynamic_reloc_range(mut dynamic: ElfDynamic, data: [u8], mut ranges: Vec<DynamicRelocRange>, tag: u64, size_tag: u64, stride_tag: u64, encoding: u64) {
+    let address = match dynamic_value(mut dynamic, tag) { .Some(value) => value, .None => return }
+    let name = dynamic_tag_name(tag)
+    let size = match dynamic_value(mut dynamic, size_tag) {
+        .Some(value) => value,
+        .None => { dynamic_warning(mut dynamic, "${name} has no valid size tag."); return }
+    }
+    if size == 0 { return }
+    let expected = dynamic.word * if encoding == 4 { 3u64 } else if encoding == 9 { 2u64 } else { 1u64 }
+    let stride = match dynamic_value(mut dynamic, stride_tag) {
+        .Some(value) => value,
+        .None => {
+            if tag != 23 || dynamic_has_tag(dynamic, stride_tag) { dynamic_warning(mut dynamic, "${name} has no valid entry size tag."); return }
+            expected
+        }
+    }
+    if stride != expected {
+        dynamic_warning(mut dynamic, "${name} has an invalid relocation entry size.")
+        return
+    }
+    if size % stride != 0 { dynamic_warning(mut dynamic, "${name} contains a partial relocation record.") }
+    let span = match dynamic_span(mut dynamic, data, address, size, name) { .Some(value) => value, .None => return }
+    let length = size - size % stride
+    if length != 0 {
+        append_dynamic_reloc(mut dynamic, mut ranges, DynamicRelocRange {
+            name: name, encoding: encoding, span: FileSpan { offset: span.offset, length: length }, stride: stride
+        })
+    }
+}
+
+priv fn dynamic_reloc_ranges(mut dynamic: ElfDynamic, data: [u8]) -> Vec<DynamicRelocRange> {
+    let ranges: Vec<DynamicRelocRange> = []
+    dynamic_reloc_range(mut dynamic, data, mut ranges, 7, 8, 9, 4)
+    dynamic_reloc_range(mut dynamic, data, mut ranges, 17, 18, 19, 9)
+    dynamic_reloc_range(mut dynamic, data, mut ranges, 36, 35, 37, 19)
+    match dynamic_value(mut dynamic, 23) {
+        .Some(_value) => {
+            match dynamic_value(mut dynamic, 20) {
+                .Some(kind) => {
+                    if kind == 7 { dynamic_reloc_range(mut dynamic, data, mut ranges, 23, 2, 9, 4) }
+                    else if kind == 17 { dynamic_reloc_range(mut dynamic, data, mut ranges, 23, 2, 19, 9) }
+                    else { dynamic_warning(mut dynamic, "DT_JMPREL uses an unsupported DT_PLTREL value.") }
+                },
+                .None => { dynamic_warning(mut dynamic, "DT_JMPREL has no valid DT_PLTREL.") }
+            }
+        },
+        .None => {}
+    }
+    ranges
+}
+
+priv fn elf_dynamic_relocations(mut scan: RelocationScan, data: [u8]) {
+    let dynamic = read_elf_dynamic(data)
+    if !dynamic.complete {
+        relocation_warning(mut scan, "ELF has no usable section table or complete PT_DYNAMIC relocation metadata.")
+    } else {
+        let ranges = dynamic_reloc_ranges(mut dynamic, data)
+        let symbols = dynamic_symbol_table(mut dynamic, data)
+        let layout = ElfSymbolLayout {
+            little: dynamic.little, word: dynamic.word, file_type: dynamic.file_type,
+            sections: 0, stride: 0, count: 0, file_at: 0, size_at: 0
+        }
+        for i in 0..ranges.len() {
+            let range = ranges[i]
+            let table = ElfRelocTable {
+                name: range.name.clone(), encoding: range.encoding, target_index: 0, target_name: "",
+                symbols: symbols, base: range.span.offset, stride: range.stride, count: range.span.length / range.stride
+            }
+            if elf_scan_reloc_table(mut scan, data, layout, dynamic.loads[..], empty_span(), table, dynamic.machine) { break }
+        }
+    }
+    for i in 0..dynamic.warnings.len() { relocation_warning(mut scan, dynamic.warnings[i]) }
+}

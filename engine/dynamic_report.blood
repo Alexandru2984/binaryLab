@@ -1,0 +1,203 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct DynamicEntry {
+    pub name: str
+    pub tag: str
+    pub value: str
+    pub category: u32
+    pub detail: str
+    pub record_offset: u64
+    pub record_length: u64
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+@derive(std.Json)
+pub struct DynamicPage {
+    pub format: str
+    pub interpreter: str
+    pub interpreter_offset: u64
+    pub interpreter_length: u64
+    pub entries: Vec<DynamicEntry>
+    pub warnings: Vec<str>
+    pub total: u64
+    pub next: u32
+}
+
+priv fn dynamic_tag_name(tag: u64) -> str {
+    match tag {
+        0 => "DT_NULL", 1 => "DT_NEEDED", 2 => "DT_PLTRELSZ", 3 => "DT_PLTGOT",
+        4 => "DT_HASH", 5 => "DT_STRTAB", 6 => "DT_SYMTAB", 7 => "DT_RELA",
+        8 => "DT_RELASZ", 9 => "DT_RELAENT", 10 => "DT_STRSZ", 11 => "DT_SYMENT",
+        12 => "DT_INIT", 13 => "DT_FINI", 14 => "DT_SONAME", 15 => "DT_RPATH",
+        16 => "DT_SYMBOLIC", 17 => "DT_REL", 18 => "DT_RELSZ", 19 => "DT_RELENT",
+        20 => "DT_PLTREL", 21 => "DT_DEBUG", 22 => "DT_TEXTREL", 23 => "DT_JMPREL",
+        24 => "DT_BIND_NOW", 25 => "DT_INIT_ARRAY", 26 => "DT_FINI_ARRAY",
+        27 => "DT_INIT_ARRAYSZ", 28 => "DT_FINI_ARRAYSZ", 29 => "DT_RUNPATH", 30 => "DT_FLAGS",
+        32 => "DT_PREINIT_ARRAY", 33 => "DT_PREINIT_ARRAYSZ", 34 => "DT_SYMTAB_SHNDX",
+        35 => "DT_RELRSZ", 36 => "DT_RELR", 37 => "DT_RELRENT", 39 => "DT_SYMTABSZ",
+        0x6ffffdf5 => "DT_GNU_PRELINKED", 0x6ffffdf6 => "DT_GNU_CONFLICTSZ",
+        0x6ffffdf7 => "DT_GNU_LIBLISTSZ", 0x6ffffdf8 => "DT_CHECKSUM",
+        0x6ffffdf9 => "DT_PLTPADSZ", 0x6ffffdfa => "DT_MOVEENT", 0x6ffffdfb => "DT_MOVESZ",
+        0x6ffffdfc => "DT_FEATURE_1", 0x6ffffdfd => "DT_POSFLAG_1",
+        0x6ffffdfe => "DT_SYMINSZ", 0x6ffffdff => "DT_SYMINENT",
+        0x6ffffef5 => "DT_GNU_HASH", 0x6ffffef6 => "DT_TLSDESC_PLT", 0x6ffffef7 => "DT_TLSDESC_GOT",
+        0x6ffffef8 => "DT_GNU_CONFLICT", 0x6ffffef9 => "DT_GNU_LIBLIST",
+        0x6ffffefa => "DT_CONFIG", 0x6ffffefb => "DT_DEPAUDIT", 0x6ffffefc => "DT_AUDIT",
+        0x6ffffefd => "DT_PLTPAD", 0x6ffffefe => "DT_MOVETAB", 0x6ffffeff => "DT_SYMINFO",
+        0x6ffffff0 => "DT_VERSYM", 0x6ffffff9 => "DT_RELACOUNT", 0x6ffffffa => "DT_RELCOUNT",
+        0x6ffffffb => "DT_FLAGS_1", 0x6ffffffc => "DT_VERDEF", 0x6ffffffd => "DT_VERDEFNUM",
+        0x6ffffffe => "DT_VERNEED", 0x6fffffff => "DT_VERNEEDNUM",
+        0x7ffffffd => "DT_AUXILIARY", 0x7fffffff => "DT_FILTER",
+        _ => "Unknown tag"
+    }
+}
+
+priv fn dynamic_tag_category(tag: u64) -> u32 {
+    match tag {
+        1 | 14 | 0x6ffffefb | 0x6ffffefc | 0x7ffffffd | 0x7fffffff => 1,
+        15 | 29 | 0x6ffffefa => 2,
+        3 | 4 | 5 | 6 | 7 | 12 | 13 | 17 | 21 | 23 | 25 | 26 | 32 | 34 | 36 |
+        0x6ffffef5 | 0x6ffffef6 | 0x6ffffef7 | 0x6ffffef8 | 0x6ffffef9 |
+        0x6ffffefd | 0x6ffffefe | 0x6ffffeff | 0x6ffffff0 | 0x6ffffffc | 0x6ffffffe => 3,
+        16 | 22 | 24 | 30 | 0x6ffffdfc | 0x6ffffdfd | 0x6ffffffb => 4,
+        _ => 5
+    }
+}
+
+priv fn dynamic_size_tag(tag: u64) -> u64 {
+    match tag {
+        5 => 10, 6 => 39, 7 => 8, 17 => 18, 23 => 2, 25 => 27,
+        26 => 28, 32 => 33, 36 => 35, 0x6ffffef8 => 0x6ffffdf6, 0x6ffffef9 => 0x6ffffdf7,
+        0x6ffffefd => 0x6ffffdf9, 0x6ffffefe => 0x6ffffdfb, 0x6ffffeff => 0x6ffffdfe,
+        _ => 0
+    }
+}
+
+priv fn dynamic_is_size(tag: u64) -> bool {
+    match tag {
+        2 | 8 | 9 | 10 | 11 | 18 | 19 | 27 | 28 | 33 | 35 | 37 | 39 |
+        0x6ffffdf6 | 0x6ffffdf7 | 0x6ffffdf9 | 0x6ffffdfa | 0x6ffffdfb | 0x6ffffdfe | 0x6ffffdff => true,
+        _ => false
+    }
+}
+
+priv fn dynamic_flag_name(tag: u64, bit: u64) -> str {
+    if tag == 30 {
+        return match bit { 0 => "ORIGIN", 1 => "SYMBOLIC", 2 => "TEXTREL", 3 => "BIND_NOW", 4 => "STATIC_TLS", _ => "" }
+    }
+    if tag == 0x6ffffffb {
+        return match bit {
+            0 => "NOW", 1 => "GLOBAL", 2 => "GROUP", 3 => "NODELETE", 4 => "LOADFLTR", 5 => "INITFIRST",
+            6 => "NOOPEN", 7 => "ORIGIN", 8 => "DIRECT", 9 => "TRANS", 10 => "INTERPOSE", 11 => "NODEFLIB",
+            12 => "NODUMP", 13 => "CONFALT", 14 => "ENDFILTEE", 15 => "DISPRELDNE", 16 => "DISPRELPND",
+            17 => "NODIRECT", 18 => "IGNMULDEF", 19 => "NOKSYMS", 20 => "NOHDR", 21 => "EDITED",
+            22 => "NORELOC", 23 => "SYMINTPOSE", 24 => "GLOBAUDIT", 25 => "SINGLETON",
+            26 => "STUB", 27 => "PIE", 28 => "KMOD", 29 => "WEAKFILTER", 30 => "NOCOMMON",
+            _ => ""
+        }
+    }
+    if tag == 0x6ffffdfc { return match bit { 0 => "PARINIT", 1 => "CONFEXP", _ => "" } }
+    if tag == 0x6ffffdfd { return match bit { 0 => "LAZYLOAD", 1 => "GROUPPERM", _ => "" } }
+    ""
+}
+
+priv fn dynamic_flags(tag: u64, value: u64) -> str {
+    let text = ""
+    for bit in 0..64u64 {
+        if value & (1u64 << bit) == 0 { continue }
+        let name = dynamic_flag_name(tag, bit)
+        if text != "" { text.push(" · ") }
+        if name != "" { text.push(name) } else { text.push("Bit ${bit}") }
+    }
+    if text == "" { "No flags set" } else { text }
+}
+
+priv fn dynamic_entry(mut dynamic: ElfDynamic, data: [u8], record: DynamicRecord) -> DynamicEntry {
+    let name = dynamic_tag_name(record.tag)
+    let category = dynamic_tag_category(record.tag)
+    let detail = ""
+    let target = empty_span()
+    if category == 1 || category == 2 {
+        if record.value < dynamic.strings.length {
+            let at = dynamic.strings.offset + record.value
+            match symbol_name(data, at, dynamic.strings.length - record.value) {
+                .Some(found) => {
+                    detail = found.text
+                    target = FileSpan { offset: at, length: found.length }
+                },
+                .None => { dynamic_warning(mut dynamic, "A dynamic string is unterminated."); detail = "Invalid string" }
+            }
+        } else {
+            dynamic_warning(mut dynamic, "A dynamic string offset is outside DT_STRTAB.")
+            detail = "Unavailable string"
+        }
+    } else if category == 3 {
+        if record.tag == 21 { detail = "Runtime debugger pointer" }
+        else {
+            detail = "Virtual address"
+            let size_tag = dynamic_size_tag(record.tag)
+            let needed = if size_tag != 0 { dynamic_value(mut dynamic, size_tag) ?? 1u64 } else { 1u64 }
+            if needed > 0 {
+                match dynamic_span(mut dynamic, data, record.value, needed, name) {
+                    .Some(span) => { target = FileSpan { offset: span.offset, length: needed } },
+                    .None => {}
+                }
+            }
+        }
+    } else if category == 4 {
+        if record.tag == 16 || record.tag == 22 || record.tag == 24 { detail = "Present" }
+        else { detail = dynamic_flags(record.tag, record.value) }
+    } else if dynamic_is_size(record.tag) { detail = "${record.value} B" }
+    else if record.tag == 20 { detail = if record.value == 7 { "DT_RELA" } else if record.value == 17 { "DT_REL" } else { "Unknown PLT relocation format" } }
+    else if record.tag == 0 { detail = "End of dynamic table" }
+    else { detail = "${record.value}" }
+    DynamicEntry {
+        name: name, tag: hex_value(record.tag, dynamic.word * 2), value: hex_value(record.value, dynamic.word * 2),
+        category: category, detail: detail, record_offset: record.offset, record_length: dynamic.word * 2,
+        target_offset: target.offset, target_length: target.length
+    }
+}
+
+pub fn inspect_dynamic(data: [u8], from: u64, category: u32, query: str) -> DynamicPage {
+    let page = DynamicPage {
+        format: "Raw", interpreter: "", interpreter_offset: 0, interpreter_length: 0, entries: [], warnings: [], total: 0, next: NOT_FOUND
+    }
+    if data.len() > MAX_FILE_BYTES || from > DYNAMIC_TAG_LIMIT || category > 5 || query.len() > 512 {
+        page.warnings.push("Dynamic inspection settings exceed the supported limits.")
+        return page
+    }
+    if data.len() < 4 || !std.bytes.eq(data[..4], b"\x7fELF") { return page }
+    page.format = "ELF"
+    let dynamic = read_elf_dynamic(data)
+    if dynamic.interpreter.length > 0 {
+        match symbol_name(data, dynamic.interpreter.offset, dynamic.interpreter.length) {
+            .Some(value) => {
+                page.interpreter = value.text
+                page.interpreter_offset = dynamic.interpreter.offset
+                page.interpreter_length = value.length
+            },
+            .None => { dynamic_warning(mut dynamic, "ELF interpreter string has no terminator.") }
+        }
+    }
+    page.total = dynamic.records.len()
+    for i in std.num.min(from, page.total)..page.total {
+        let record = dynamic.records[i]
+        if category != 0 && dynamic_tag_category(record.tag) != category { continue }
+        let entry = dynamic_entry(mut dynamic, data, record)
+        if query != "" && !std.text.contains(entry.name, query) && !std.text.contains(entry.tag, query) && !std.text.contains(entry.value, query) && !std.text.contains(entry.detail, query) { continue }
+        if page.entries.len() >= SYMBOL_PAGE_SIZE { page.next = i.to_u32(); break }
+        page.entries.push(move entry)
+    }
+    page.warnings = dynamic.warnings
+    page
+}
+
+@export("bl_dynamic") pub fn export_dynamic(data: [u8], from: u32, category: u32, query: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_dynamic(data, from.to_u64(), category, std.text.from_utf8_lossy(query))
+    let bytes = std.bytes.of_str(std.json.encode(page))
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

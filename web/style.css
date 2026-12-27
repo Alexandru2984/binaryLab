@@ -263,3 +263,11 @@ h2 { font-size: 13px; font-weight: 650; margin: 0; }
 .relocation-record .relocation-symbol { color: var(--accent); }
 .relocation-target { max-width: 100%; font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; }
 .relocation-unavailable { color: var(--muted); font-size: 11px; margin: 0; }
+
+#dynamic-status.error { color: var(--danger); }
+#dynamic-page { color: var(--muted); font: 11px var(--mono); text-align: center; }
+#dynamic-interpreter { margin-bottom: 12px; }
+.dynamic-entry { border-bottom: 1px solid var(--line); padding-bottom: 9px; }
+.dynamic-entry .dynamic-record { border-bottom: 0; gap: 5px; }
+.dynamic-record .dynamic-detail, .dynamic-interpreter .dynamic-detail { color: var(--accent); }
+.dynamic-target { max-width: 100%; font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; }

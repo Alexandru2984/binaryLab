@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture } from './fixtures.js';
+import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture, elfDynamicFixture } from './fixtures.js';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
@@ -27,7 +27,7 @@ if (!url) {
     url = 'http://127.0.0.1:' + server.address().port;
 }
 
-test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, relocations, BPS patches and privacy', { timeout: 60000 }, async t => {
+test('browser end-to-end editing, search, replacement, inspection, aligned comparison, analysis, symbols, WASM code, addresses, relocations, dynamic tables, BPS patches and privacy', { timeout: 60000 }, async t => {
     const browser = await chromium.launch({ headless: true });
     t.after(async () => { await browser.close(); if (server) await new Promise(resolve => server.close(resolve)); });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
@@ -694,6 +694,54 @@ test('browser end-to-end editing, search, replacement, inspection, aligned compa
     await page.locator('#relocation-next').click();
     await page.locator('#relocation-status').getByText('7 relocations · end of results').waitFor();
     await page.locator('#relocation-results').getByText('Target bytes unavailable', { exact: true }).waitFor();
+    const dynamicElf = elfDynamicFixture(true, true, { many: 70 });
+    await page.locator('#file').setInputFiles({ name: 'sectionless.elf', mimeType: 'application/octet-stream', buffer: dynamicElf.bytes });
+    await page.locator('#file-name').getByText('sectionless.elf', { exact: true }).waitFor();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Dynamic', exact: true }).click();
+    await page.locator('#dynamic-interpreter').getByText('/lib/ld-test.so', { exact: true }).waitFor();
+    await page.locator('.dynamic-interpreter').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00000200'));
+    async function filterDynamic(category, query) {
+        await page.locator('#dynamic-category').selectOption(category);
+        await page.locator('#dynamic-query').fill(query);
+        await page.locator('#dynamic-filter').click();
+        await page.waitForFunction(() => /shown ·/.test(document.getElementById('dynamic-status').textContent));
+    }
+    await filterDynamic('1', '');
+    await page.locator('#dynamic-status').getByText(/64 shown/).waitFor();
+    await page.locator('#dynamic-next').click();
+    await page.locator('#dynamic-status').getByText(/9 shown/).waitFor();
+    assert.equal(await page.locator('#dynamic-next').isDisabled(), true);
+    await page.locator('#dynamic-previous').click();
+    await filterDynamic('1', 'libtwo');
+    await page.locator('.dynamic-detail').getByText('libtwo.so', { exact: true }).waitFor();
+    await page.locator('.dynamic-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x0000100B'));
+    await filterDynamic('2', '');
+    await page.locator('.dynamic-detail').getByText('$ORIGIN/lib:/opt/local', { exact: true }).waitFor();
+    await filterDynamic('4', '');
+    await page.locator('.dynamic-detail').getByText('NOW · PIE', { exact: true }).waitFor();
+
+    await page.getByRole('button', { name: 'Symbols', exact: true }).click();
+    await filterSymbols('0', 'defined');
+    await page.locator('.symbol-name').getByText('defined', { exact: true }).waitFor();
+    await page.locator('#symbols-results .symbol-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('A · 0x00001A00'));
+    await page.getByRole('button', { name: 'Relocations', exact: true }).click();
+    await filterRelocations('DT_JMPREL', '1 relocation · end of results');
+    await page.locator('.relocation-symbol').getByText('Symbol #1 · external', { exact: true }).waitFor();
+
+    const dynamicB = elfDynamicFixture(false, false, { hash: 'sysv' });
+    await page.locator('#comparison-file').setInputFiles({ name: 'sectionless32.elf', mimeType: 'application/octet-stream', buffer: dynamicB.bytes });
+    await page.locator('#comparison-name').getByText('sectionless32.elf', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('comparison');
+    await page.getByRole('button', { name: 'Dynamic', exact: true }).click();
+    await filterDynamic('1', 'libone');
+    await page.locator('.dynamic-detail').getByText('libone.so', { exact: true }).waitFor();
+    await page.locator('.dynamic-target').click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('B · 0x00001001'));
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.deepEqual(errors, []);

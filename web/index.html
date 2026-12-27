@@ -66,7 +66,7 @@
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button><button type="button" data-structure-view="dynamic" aria-pressed="false">Dynamic</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -121,6 +121,18 @@
               <div id="relocation-warnings"></div>
               <div id="relocation-results"></div>
               <div class="strings-pages"><button id="relocation-previous" class="button compact" disabled>‹ Previous</button><span id="relocation-page"></span><button id="relocation-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-dynamic" hidden>
+              <div id="dynamic-interpreter"></div>
+              <form id="dynamic-form" class="strings-form">
+                <label for="dynamic-category">Category</label><select id="dynamic-category"><option value="0">All tags</option><option value="1">Libraries / names</option><option value="2">Search paths</option><option value="3">Addresses</option><option value="4">Flags</option><option value="5">Other values</option></select>
+                <label for="dynamic-query">Contains</label><input id="dynamic-query" maxlength="128" placeholder="Tag or value" spellcheck="false">
+                <button id="dynamic-filter" class="button compact primary" type="submit">Filter dynamic tags</button>
+              </form>
+              <p id="dynamic-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="dynamic-warnings"></div>
+              <div id="dynamic-results"></div>
+              <div class="strings-pages"><button id="dynamic-previous" class="button compact" disabled>‹ Previous</button><span id="dynamic-page"></span><button id="dynamic-next" class="button compact" disabled>Next ›</button></div>
             </div>
           </section>
           <section id="tab-analysis" class="tab-content" hidden>

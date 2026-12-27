@@ -88,21 +88,14 @@ priv fn elf_reloc_target(mut scan: RelocationScan, data: [u8], layout: ElfSymbol
         return empty_span()
     }
     if layout.file_type != 2 && layout.file_type != 3 { return empty_span() }
-    let target = empty_span()
-    for i in 0..loads.len() {
-        let load = loads[i]
-        if !address_fits(load.va, load.memory_size, limit) || address < load.va { continue }
-        let delta = address - load.va
-        if delta >= load.raw_size || width > load.raw_size - delta || load.raw_offset > data.len() || delta > data.len() - load.raw_offset { continue }
-        let offset = load.raw_offset + delta
-        if !contains_range(data, offset, width) { continue }
-        if target.length != 0 && target.offset != offset {
-            relocation_warning(mut scan, "An ELF relocation location has conflicting PT_LOAD mappings.")
-            return empty_span()
+    let ambiguous = false
+    match elf_va_span(data, loads, limit, address, width, mut ambiguous) {
+        .Some(span) => FileSpan { offset: span.offset, length: width },
+        .None => {
+            if ambiguous { relocation_warning(mut scan, "An ELF relocation location has conflicting PT_LOAD mappings.") }
+            empty_span()
         }
-        target = FileSpan { offset: offset, length: width }
     }
-    target
 }
 
 priv fn elf_reloc_entry(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], names: FileSpan, table: ElfRelocTable, machine: u64, at: u64) -> bool {
@@ -197,14 +190,20 @@ priv fn elf_relr_table(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLa
     false
 }
 
+priv fn elf_scan_reloc_table(mut scan: RelocationScan, data: [u8], layout: ElfSymbolLayout, loads: [ImageRange], names: FileSpan, table: ElfRelocTable, machine: u64) -> bool {
+    if table.encoding == 19 { return elf_relr_table(mut scan, data, layout, loads, table) }
+    for j in 0..table.count {
+        if !relocation_record(mut scan) || elf_reloc_entry(mut scan, data, layout, loads, names, table, machine, table.base + j * table.stride) { return true }
+    }
+    false
+}
+
 priv fn elf_relocations(mut scan: RelocationScan, data: [u8]) {
     let layout = match elf_section_layout(mut scan.parser, data) {
         .Some(value) => value,
-        .None => {
-            relocation_warning(mut scan, "Section-based ELF relocations require a section table.")
-            return
-        }
+        .None => { elf_dynamic_relocations(mut scan, data); return }
     }
+    if layout.count == 0 { elf_dynamic_relocations(mut scan, data); return }
     let machine = number(data, 18, 2, layout.little)
     let names = elf_reloc_names(data, layout)
     let loads: Vec<ImageRange> = []
@@ -240,12 +239,6 @@ priv fn elf_relocations(mut scan: RelocationScan, data: [u8]) {
             target_index: target, target_name: if target == 0 { "" } else { elf_reloc_section_name(data, layout, names, target) },
             symbols: symbols, base: base, stride: stride, count: size / stride
         }
-        if encoding == 19 {
-            if elf_relr_table(mut scan, data, layout, loads[..], table) { return }
-        } else {
-            for j in 0..table.count {
-                if !relocation_record(mut scan) || elf_reloc_entry(mut scan, data, layout, loads[..], names, table, machine, base + j * stride) { return }
-            }
-        }
+        if elf_scan_reloc_table(mut scan, data, layout, loads[..], names, table, machine) { return }
     }
 }

@@ -1,6 +1,6 @@
 # BinaryLab
 
-A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping, relocation decoding and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
+A browser-based binary inspector, hex editor, and binary comparison tool. The parsing, byte search, numeric reads, edits, difference detection, aligned comparisons, string extraction, byte histograms, symbol table decoding, executable address mapping, relocation decoding, ELF dynamic linking inspection and WebAssembly disassembly execute in a standalone Blood WebAssembly module. A dedicated Web Worker owns the file buffers. All file reads and edits happen locally in the browser.
 
 ## Features
 
@@ -8,6 +8,7 @@ A browser-based binary inspector, hex editor, and binary comparison tool. The pa
 - Inspect ELF32 and ELF64 (little and big endian), PE32 and PE32+, core WebAssembly v1 section envelopes, and BPS patch headers and checksums. Unrecognized formats open as raw bytes. Region and header entries navigate directly to their file bytes.
 - Browse ELF static and dynamic symbol tables, PE imports and exports, and WebAssembly imports and exports. Filter by name, module or category, select the encoded entry and jump to file-backed targets including WebAssembly function bodies.
 - Map ELF virtual addresses and PE virtual addresses/RVAs to file offsets in both directions. Inspect loadable ranges, permissions, entry points, zero-filled memory, raw padding and overlapping mappings.
+- Inspect ELF program interpreters, declared library dependencies, search paths, dynamic flags and table pointers. Decode dynamic symbols and relocations in sectionless images using PT_DYNAMIC and PT_LOAD.
 - Inspect ELF REL, RELA and packed RELR relocation sections and PE image base relocations. Filter by type, symbol, table or target address, and select encoded records or file-backed relocation locations.
 - Disassemble core WebAssembly function bodies, including private and imported functions in the catalog, custom function names, local declarations, instruction operands, nested control depth and direct function references. Select instruction bytes or navigate between functions.
 - Interpret selected bytes as signed and unsigned 8/16/32/64-bit integers, IEEE 754 floats, and ASCII, with selectable byte order.
@@ -43,7 +44,7 @@ Alignment reports are limited to 4,096 changes, with bounded computation for anc
 
 Open **Structure → Symbols** for either loaded file. Choose all entries, imports, exports or other symbols, and optionally enter a case-sensitive substring of the displayed name or module. Select a symbol to highlight its encoded table entry. A **Target** button appears when the referenced bytes can be resolved within the file.
 
-- [ELF](https://gabi.xinuos.com/v42/elf/05-symtab.html) supports section-backed static and dynamic symbol tables in both classes and byte orders, including extended section indexes and section-relative addresses in relocatable objects. Dynamic externally visible definitions and undefined references are grouped as exports and imports. Static symbols and locally visible entries are grouped as other symbols.
+- [ELF](https://gabi.xinuos.com/v42/elf/05-symtab.html) supports section-backed static and dynamic symbol tables in both classes and byte orders, including extended section indexes and section-relative addresses in relocatable objects. When the section table is unavailable, PT_DYNAMIC supplies a dynamic symbol table whose count is derived from DT_HASH, DT_GNU_HASH or DT_SYMTABSZ. Dynamic externally visible definitions and undefined references are grouped as exports and imports. Static symbols and locally visible entries are grouped as other symbols.
 - [PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format) supports regular import lookup and address tables, named and ordinal imports, named and ordinal-only exports, aliases and forwarder strings. Addresses are resolved through file-backed sections.
 - [WebAssembly](https://webassembly.github.io/spec/core/binary/modules.html) supports core import and export vectors for functions, tables, memories, globals and tags. Defined function exports can navigate to their encoded code bodies.
 
@@ -64,10 +65,18 @@ The Blood engine uses checked unsigned 64-bit arithmetic and hexadecimal strings
 
 Open **Structure → Relocations** for either file. Filter by a case-sensitive substring of the table, encoding, relocation type, symbol, target section or displayed address. Select a record to highlight its encoded bytes. A **Target** button selects a complete file-backed field when its width is known. A **Location** button selects the first byte for types whose field width is not decoded.
 
-- [ELF](https://gabi.xinuos.com/elf/06-reloc.html) supports section-backed REL, RELA and RELR tables in ELF32 and ELF64, in either byte order. RELA addends are signed decimal strings and REL/RELR addends are identified as implicit. RELR bitmap words expand to individual locations while retaining the original encoded word offset. Symbol names come from the linked symbol and string tables. Relocatable files use section-relative target offsets; linked images use the referenced section or declared PT_LOAD ranges. Mnemonics cover common x86, x86-64, ARM, AArch64, RISC-V and MIPS relocation identifiers from the ELF ABI constants, with numeric identifiers for unknown types. The MIPS64 compound operation fields and SPARC64 type-data field are displayed separately. Sectionless ELF dynamic tables and compressed relocation sections are outside this section-based inspector.
+- [ELF](https://gabi.xinuos.com/elf/06-reloc.html) supports section-backed REL, RELA and RELR tables in ELF32 and ELF64, in either byte order. RELA addends are signed decimal strings and REL/RELR addends are identified as implicit. RELR bitmap words expand to individual locations while retaining the original encoded word offset. Symbol names come from the linked symbol and string tables. Relocatable files use section-relative target offsets; linked images use the referenced section or declared PT_LOAD ranges. Mnemonics cover common x86, x86-64, ARM, AArch64, RISC-V and MIPS relocation identifiers from the ELF ABI constants, with numeric identifiers for unknown types. The MIPS64 compound operation fields and SPARC64 type-data field are displayed separately. When the section table is unavailable, PT_DYNAMIC supplies DT_REL, DT_RELA, DT_RELR and DT_JMPREL ranges. Overlapping entry-aligned tables are decoded once. Compressed relocation sections remain outside the inspector.
 - [PE](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-reloc-section-image-only) supports the image base relocation data directory, including ABSOLUTE padding entries, HIGH, LOW, HIGHLOW, paired HIGHADJ and DIR64 records, and machine-specific type labels. Entries show target RVAs and the paired signed low word for HIGHADJ. Ambiguous or missing file-backed targets cannot be selected.
 
 The decoder inspects records without applying relocations or executing a file. It bounds scans to the first 4,096 ELF sections, 131,072 encoded records and 131,072 expanded entries, in pages of 64 matching relocations. Malformed sections, relocation blocks and unresolved symbols are reported with warnings. Changes to either loaded file refresh the inspector.
+
+## ELF dynamic linking
+
+Open **Structure → Dynamic** for ELF executables or shared objects. The inspector reads the file-backed PT_DYNAMIC array through its DT_NULL terminator, independently of the section table. The program interpreter comes from PT_INTERP. Choose **Libraries / names**, **Search paths**, **Addresses**, **Flags** or **Other values**, and optionally filter by a case-sensitive substring of the tag, encoded value or decoded detail. Library names and search paths come from DT_STRTAB/DT_STRSZ. Select a row to highlight its encoded dynamic record, or use its target button to select available string bytes or mapped pointer targets.
+
+The [ELF dynamic linking format](https://gabi.xinuos.com/elf/08-dynamic.html) defines DT_NEEDED, DT_SONAME, DT_RPATH, DT_RUNPATH, DT_FLAGS and the table addresses and sizes. The inspector also recognizes common GNU dynamic tags and flag bits. It displays the declared names and paths in file order, without resolving the installed libraries or executing the dynamic linker.
+
+For sectionless images, the Symbols view uses DT_SYMTAB/DT_SYMENT and a validated symbol count from DT_SYMTABSZ, the System V hash table or [GNU hash buckets and chains](https://sourceware.org/pipermail/binutils/2006-October/049450.html). The Relocations view uses the dynamic relocation table address, size and entry-size tags, retaining numeric symbol indexes if names are unavailable. File locations must resolve through unambiguous PT_LOAD mappings. Dynamic records are limited to 4,096 tags in pages of 64, program headers to 512, and GNU hash bucket and chain scans to 131,072 entries. Incomplete PT_DYNAMIC arrays can be inspected but cannot drive sectionless symbol or relocation decoding.
 
 ## WebAssembly code
 
@@ -117,6 +126,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `engine/search.blood` — linear exact and masked scans, match paging and bounded batch byte replacement.
 - `engine/symbols.blood` — bounded symbol pagination and filtering.
 - `engine/elf_symbols.blood`, `engine/pe_symbols.blood`, `engine/wasm_symbols.blood` — format-specific linkage and file-backed address resolution.
+- `engine/elf_dynamic.blood`, `engine/dynamic_report.blood`, `engine/dynamic_symbols.blood`, `engine/dynamic_relocations.blood` — ELF dynamic tag parsing and sectionless linker metadata.
 - `engine/addresses.blood` — checked ELF and PE image ranges and bidirectional address resolution.
 - `engine/relocations.blood`, `engine/elf_relocations.blood`, `engine/pe_relocations.blood`, `engine/relocation_types.blood` — bounded relocation inspection and architecture-specific identifiers.
 - `engine/wasm_functions.blood`, `engine/wasm_code.blood`, `engine/wasm_opcodes.blood` — bounded function catalog, instruction decoding and opcode assignments.
@@ -127,6 +137,7 @@ Keyboard shortcuts: Ctrl/Cmd+O opens a file, Ctrl/Cmd+F focuses search, Ctrl/Cmd
 - `web/symbols.js` — symbol filtering, pagination and navigation.
 - `web/addresses.js` — address lookups, image ranges and byte navigation.
 - `web/relocations.js` — relocation filtering, paging and byte navigation.
+- `web/dynamic.js` — dynamic tags, interpreter and dependency navigation.
 - `web/wasm-code.js` — function catalog, instruction pages and direct function navigation.
 - `web/alignment.js` — aligned change previews, navigation and selective application.
 - `web/patterns.js` and `web/search.js` — pattern parsing, all-match results and replacement previews.

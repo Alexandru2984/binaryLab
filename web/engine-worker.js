@@ -236,12 +236,14 @@ async function handle(engine, action, params) {
         case 'strings':
         case 'symbols':
         case 'relocations':
+        case 'dynamic':
         case 'wasmFunctions': {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) throw new Error('Open the file before analyzing it.');
             if (action === 'profile') return engine.profile(entry.buffer);
             if (action === 'symbols') return engine.symbols(entry.buffer, params);
             if (action === 'relocations') return engine.relocations(entry.buffer, params);
+            if (action === 'dynamic') return engine.dynamic(entry.buffer, params);
             if (action === 'wasmFunctions') return engine.wasmFunctions(entry.buffer, params);
             return engine.strings(entry.buffer, params);
         }

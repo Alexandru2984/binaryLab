@@ -436,3 +436,101 @@ export function peRelocationFixture(wide = true, count = 4) {
     bytes.writeUInt16LE(0, 0x30a + length);
     return { ...fixture, directory: dir, blockLength: length };
 }
+
+export function elfDynamicFixture(wide = true, little = true, { hash = 'gnu', many = 0, overlap = false } = {}) {
+    const bytes = Buffer.alloc(8192);
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const word = wide ? 8 : 4;
+    const header = wide ? 64 : 52;
+    const stride = wide ? 56 : 32;
+    const symbolStride = wide ? 24 : 16;
+    const base = wide ? 0xf000000023450000n : 0x10000n;
+    const va = offset => base + BigInt(offset);
+    const write = (at, value, width) => {
+        if (width === 8) v.setBigUint64(at, BigInt.asUintN(64, BigInt(value)), little);
+        else if (width === 4) v.setUint32(at, Number(BigInt.asUintN(32, BigInt(value))), little);
+        else if (width === 2) v.setUint16(at, Number(value), little);
+        else v.setUint8(at, Number(value));
+    };
+    bytes.set([0x7f, 69, 76, 70, wide ? 2 : 1, little ? 1 : 2, 1]);
+    write(16, 3, 2);
+    write(18, wide ? 62 : 3, 2);
+    write(24 + word, header, word);
+    const tail = 24 + 3 * word;
+    write(tail + 4, header, 2);
+    write(tail + 6, stride, 2);
+    write(tail + 8, 3, 2);
+    const strings = Buffer.from('\0libone.so\0libtwo.so\0sample.so\0$ORIGIN/lib:/opt/local\0/old/path\0external\0defined\0other\0');
+    const string = name => strings.indexOf(Buffer.from(name));
+    bytes.set(strings, 0x1000);
+    const interpreter = Buffer.from('/lib/ld-test.so\0');
+    bytes.set(interpreter, 0x200);
+    const entries = [
+        [1, string('libone.so')], [1, string('libtwo.so')], [14, string('sample.so')],
+        [29, string('$ORIGIN/lib:/opt/local')], [15, string('/old/path')],
+        [5, va(0x1000)], [10, strings.length], [6, va(0x1200)], [11, symbolStride],
+        [7, va(0x1600)], [8, 3 * word * 3], [9, word * 3],
+        [17, va(0x1700)], [18, word * 2], [19, word * 2],
+        [36, va(0x1800)], [35, word * 2], [37, word],
+        [23, va(overlap ? 0x1600 + 2 * word * 3 : 0x1900)], [2, word * 3], [20, 7],
+        [12, va(0x1a00)], [30, 9], [0x6ffffffb, 0x08000001], [21, 0],
+        [0x70001234, wide ? 0xfedcba9876543210n : 0xfedcba98n]
+    ];
+    if (hash === 'sysv') {
+        entries.push([4, va(0x1400)]);
+        [1, 4, 2, 0, 0, 3, 0].forEach((value, i) => write(0x1400 + i * 4, value, 4));
+    } else if (hash === 'gnu') {
+        entries.push([0x6ffffef5, va(0x1400)]);
+        [1, 2, 1, 5].forEach((value, i) => write(0x1400 + i * 4, value, 4));
+        write(0x1410, 0, word);
+        write(0x1410 + word, 2, 4);
+        write(0x1414 + word, 0x1234, 4);
+        write(0x1418 + word, 0x5679, 4);
+    } else if (hash === 'size') entries.push([39, 4 * symbolStride]);
+    for (let i = 0; i < many; i++) entries.push([1, string('libone.so')]);
+    entries.push([0, 0]);
+    const dynamicLength = entries.length * word * 2;
+    const program = (i, kind, offset, length, flags) => {
+        const p = header + i * stride;
+        const fileAt = p + (wide ? 8 : 4);
+        write(p, kind, 4);
+        write(p + (wide ? 4 : 24), flags, 4);
+        write(fileAt, offset, word);
+        write(fileAt + word, va(offset), word);
+        write(fileAt + word * 3, length, word);
+        write(fileAt + word * 4, length, word);
+    };
+    program(0, 1, 0, bytes.length, 7);
+    program(1, 2, 0x300, dynamicLength, 6);
+    program(2, 3, 0x200, interpreter.length, 4);
+    entries.forEach(([tag, value], i) => {
+        write(0x300 + i * 2 * word, tag, word);
+        write(0x300 + i * 2 * word + word, value, word);
+    });
+    const symbol = (i, name, info, section, value, size) => {
+        const at = 0x1200 + i * symbolStride;
+        const infoAt = at + (wide ? 4 : 12);
+        const valueAt = at + (wide ? 8 : 4);
+        write(at, string(name), 4);
+        write(infoAt, info, 1);
+        write(infoAt + 2, section, 2);
+        write(valueAt, value, word);
+        write(valueAt + word, size, word);
+    };
+    symbol(1, 'external', 0x12, 0, 0, 0);
+    symbol(2, 'defined', 0x12, 1, va(0x1a00), 4);
+    symbol(3, 'other', 0x22, 1, va(0x1a10), 8);
+    const reloc = (at, target, type, symbol, addend) => {
+        write(at, va(target), word);
+        write(at + word, BigInt(symbol) << BigInt(wide ? 32 : 8) | BigInt(type), word);
+        if (addend !== undefined) write(at + 2 * word, addend, word);
+    };
+    reloc(0x1600, 0x1a20, 2, 1, -7);
+    reloc(0x1600 + word * 3, 0x1a28, 1, 2, 12);
+    reloc(0x1600 + word * 6, 0x1a30, 7, 3, 0);
+    reloc(0x1700, 0x1a38, 2, 1);
+    write(0x1800, va(0x1a40), word);
+    write(0x1800 + word, 0b1011, word);
+    reloc(0x1900, 0x1a80, 7, 1, 0);
+    return { bytes, word, header, stride, base, dynamicLength, entries, write, va };
+}

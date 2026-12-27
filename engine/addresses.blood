@@ -176,9 +176,14 @@ priv fn elf_address_map(mut scan: AddressScan, data: [u8]) {
     if scan.report.regions.len() == 0 { address_warning(mut scan, "No usable ELF PT_LOAD ranges were found.") }
 }
 
-// Use the same bounded PT_LOAD declarations for address conversion and relocations.
-priv fn elf_load_ranges(data: [u8], word: u64, little: bool, mut warnings: Vec<str>) -> Vec<ImageRange> {
-    let ranges: Vec<ImageRange> = []
+@derive(Copy)
+priv struct ElfProgramTable {
+    pub offset: u64
+    pub stride: u64
+    pub count: u64
+}
+
+priv fn elf_program_table(data: [u8], word: u64, little: bool, mut warnings: Vec<str>) -> Option<ElfProgramTable> {
     let wide = word == 8
     let header = if wide { 64u64 } else { 52u64 }
     let phoff = number(data, 24 + word, word, little)
@@ -191,20 +196,31 @@ priv fn elf_load_ranges(data: [u8], word: u64, little: bool, mut warnings: Vec<s
         let shminimum = if wide { 64u64 } else { 40u64 }
         if shoff == 0 || shstride < shminimum || !contains_range(data, shoff, shminimum) {
             image_warning(mut warnings, "Extended ELF program header count has no valid section zero.")
-            return ranges
+            return .None
         }
         count = number(data, shoff + 12 + 4 * word, 4, little)
     }
-    if count == 0 { image_warning(mut warnings, "ELF image has no program headers."); return ranges }
+    if count == 0 { image_warning(mut warnings, "ELF image has no program headers."); return .None }
     if phoff < header || phoff > data.len() || stride < (if wide { 56u64 } else { 32u64 }) {
         image_warning(mut warnings, "Invalid ELF program header table.")
-        return ranges
+        return .None
     }
     let available = (data.len() - phoff) / stride
     if count > available { image_warning(mut warnings, "ELF program header table is truncated.") }
     if count > 512 { image_warning(mut warnings, "Mapping is limited to the first 512 ELF program headers.") }
-    for i in 0..std.num.min(std.num.min(count, available), 512u64) {
-        let p = phoff + i * stride
+    .Some(ElfProgramTable { offset: phoff, stride: stride, count: std.num.min(std.num.min(count, available), 512u64) })
+}
+
+priv fn elf_load_ranges(data: [u8], word: u64, little: bool, mut warnings: Vec<str>) -> Vec<ImageRange> {
+    let table = match elf_program_table(data, word, little, mut warnings) { .Some(value) => value, .None => return [] }
+    elf_load_table(data, word, little, table, mut warnings)
+}
+
+priv fn elf_load_table(data: [u8], word: u64, little: bool, table: ElfProgramTable, mut warnings: Vec<str>) -> Vec<ImageRange> {
+    let ranges: Vec<ImageRange> = []
+    let wide = word == 8
+    for i in 0..table.count {
+        let p = table.offset + i * table.stride
         if number(data, p, 4, little) != 1 { continue }
         let file_at = p + if wide { 8u64 } else { 4u64 }
         let filesz = number(data, file_at + word * 3, word, little)
@@ -215,11 +231,30 @@ priv fn elf_load_ranges(data: [u8], word: u64, little: bool, mut warnings: Vec<s
             name: "LOAD #${i}", permissions: address_permissions(flags & 4 != 0, flags & 2 != 0, flags & 1 != 0),
             va: number(data, file_at + word, word, little), rva: 0,
             memory_size: memsz, raw_offset: number(data, file_at, word, little), raw_size: filesz, raw_valid: true,
-            record: FileSpan { offset: p, length: stride }
+            record: FileSpan { offset: p, length: table.stride }
         })
     }
     ranges
 }
+
+// Require unambiguous file backing, even for overlapping PT_LOAD declarations.
+priv fn elf_va_span(data: [u8], loads: [ImageRange], limit: u64, address: u64, needed: u64, mut ambiguous: bool) -> Option<FileSpan> {
+    if needed == 0 || !address_fits(address, needed, limit) { return .None }
+    let found = empty_span()
+    for i in 0..loads.len() {
+        let load = loads[i]
+        if !address_fits(load.va, load.memory_size, limit) || address < load.va { continue }
+        let delta = address - load.va
+        if delta >= load.raw_size || needed > load.raw_size - delta || load.raw_offset > data.len() || delta > data.len() - load.raw_offset { continue }
+        let offset = load.raw_offset + delta
+        let available = std.num.min(load.raw_size - delta, data.len() - offset)
+        if needed > available { continue }
+        if found.length != 0 && found.offset != offset { ambiguous = true; return .None }
+        if found.length == 0 || available < found.length { found = FileSpan { offset: offset, length: available } }
+    }
+    if found.length != 0 { .Some(found) } else { .None }
+}
+
 
 priv fn pe_address_region(mut scan: AddressScan, data: [u8], mut range: ImageRange, base: u64, image_size: u64) {
     let span = std.num.max(range.memory_size, range.raw_size)

@@ -152,6 +152,25 @@ export class BinaryEngine {
         }
     }
 
+    dynamic(buffer, { from = 0, category = 0, query = '' } = {}) {
+        if (!Number.isInteger(from) || from < 0 || from > 4096 || ![0, 1, 2, 3, 4, 5].includes(category) ||
+            typeof query !== 'string') throw new Error('Invalid dynamic scan settings.');
+        const bytes = new TextEncoder().encode(query);
+        if (bytes.length > 512) throw new Error('Dynamic filters are limited to 512 UTF-8 bytes.');
+        const filter = this.upload(bytes);
+        let output;
+        try {
+            output = this.allocate(512 * 1024);
+            const size = this.exports.bl_dynamic(buffer.ptr, buffer.length, from, category,
+                filter.ptr, filter.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The dynamic report exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+            this.free(filter);
+        }
+    }
+
     relocations(buffer, { from = 0, query = '' } = {}) {
         if (!Number.isInteger(from) || from < 0 || from > 131072 || typeof query !== 'string') {
             throw new Error('Invalid relocation scan settings.');

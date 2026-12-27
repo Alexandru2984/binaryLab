@@ -1,0 +1,250 @@
+namespace binarylab
+
+priv const DYNAMIC_TAG_LIMIT: u64 = 4096
+
+@derive(Copy)
+priv struct DynamicRecord {
+    pub tag: u64
+    pub value: u64
+    pub offset: u64
+}
+
+priv struct ElfDynamic {
+    pub word: u64
+    pub little: bool
+    pub machine: u64
+    pub file_type: u64
+    pub limit: u64
+    pub loads: Vec<ImageRange>
+    pub records: Vec<DynamicRecord>
+    pub interpreter: FileSpan
+    pub table: FileSpan
+    pub strings: FileSpan
+    pub complete: bool
+    pub warnings: Vec<str>
+}
+
+priv fn dynamic_warning(mut dynamic: ElfDynamic, message: str) {
+    image_warning(mut dynamic.warnings, message)
+}
+
+priv fn dynamic_has_tag(dynamic: ElfDynamic, tag: u64) -> bool {
+    for i in 0..dynamic.records.len() {
+        if dynamic.records[i].tag == tag { return true }
+    }
+    false
+}
+
+priv fn dynamic_value(mut dynamic: ElfDynamic, tag: u64) -> Option<u64> {
+    let found = false
+    let value: u64 = 0
+    for i in 0..dynamic.records.len() {
+        let record = dynamic.records[i]
+        if record.tag != tag { continue }
+        if found && record.value != value {
+            dynamic_warning(mut dynamic, "Conflicting singleton dynamic tag ${hex_value(tag, dynamic.word * 2)}.")
+            return .None
+        }
+        found = true
+        value = record.value
+    }
+    if found { .Some(value) } else { .None }
+}
+
+priv fn dynamic_span(mut dynamic: ElfDynamic, data: [u8], va: u64, needed: u64, label: str) -> Option<FileSpan> {
+    let ambiguous = false
+    match elf_va_span(data, dynamic.loads[..], dynamic.limit, va, needed, mut ambiguous) {
+        .Some(span) => .Some(span),
+        .None => {
+            dynamic_warning(mut dynamic, "${label} has no unambiguous file backing.")
+            .None
+        }
+    }
+}
+
+priv fn read_elf_dynamic(data: [u8]) -> ElfDynamic {
+    let dynamic = ElfDynamic {
+        word: 0, little: true, machine: 0, file_type: 0, limit: 0, loads: [], records: [],
+        interpreter: empty_span(), table: empty_span(), strings: empty_span(), complete: false, warnings: []
+    }
+    if data.len() < 16 || !std.bytes.eq(data[..4], b"\x7fELF") ||
+        (data[4] != 1 && data[4] != 2) || (data[5] != 1 && data[5] != 2) {
+        dynamic_warning(mut dynamic, "Invalid ELF class or byte order.")
+        return dynamic
+    }
+    let wide = data[4] == 2
+    let word = if wide { 8u64 } else { 4u64 }
+    if data.len() < (if wide { 64u64 } else { 52u64 }) { dynamic_warning(mut dynamic, "Truncated ELF header."); return dynamic }
+    dynamic.word = word
+    dynamic.little = data[5] == 1
+    dynamic.limit = if wide { std.u64.MAX } else { 4294967295u64 }
+    dynamic.machine = number(data, 18, 2, dynamic.little)
+    dynamic.file_type = number(data, 16, 2, dynamic.little)
+    if dynamic.file_type != 2 && dynamic.file_type != 3 { return dynamic }
+    let little = dynamic.little
+    let programs = match elf_program_table(data, word, little, mut dynamic.warnings) { .Some(value) => value, .None => return dynamic }
+    dynamic.loads = elf_load_table(data, word, little, programs, mut dynamic.warnings)
+    let dynamic_seen = false
+    let multiple = false
+    let truncated = false
+    for i in 0..programs.count {
+        let p = programs.offset + i * programs.stride
+        let kind = number(data, p, 4, little)
+        if kind != 2 && kind != 3 { continue }
+        let file_at = p + if wide { 8u64 } else { 4u64 }
+        let offset = number(data, file_at, word, little)
+        let size = number(data, file_at + word * 3, word, little)
+        if kind == 3 {
+            if dynamic.interpreter.length != 0 { dynamic_warning(mut dynamic, "Multiple ELF PT_INTERP segments."); continue }
+            if size > 0 && contains_range(data, offset, size) { dynamic.interpreter = FileSpan { offset: offset, length: size } }
+            else { dynamic_warning(mut dynamic, "Invalid or truncated ELF interpreter range.") }
+            continue
+        }
+        if dynamic_seen { multiple = true; continue }
+        dynamic_seen = true
+        if offset > data.len() || size == 0 { dynamic_warning(mut dynamic, "Invalid ELF PT_DYNAMIC range."); continue }
+        let available = std.num.min(size, data.len() - offset)
+        if available < size {
+            truncated = true
+            dynamic_warning(mut dynamic, "ELF PT_DYNAMIC segment is truncated.")
+        }
+        dynamic.table = FileSpan { offset: offset, length: available }
+        let va = number(data, file_at + word, word, little)
+        let memory = number(data, file_at + word * 4, word, little)
+        match dynamic_span(mut dynamic, data, va, size, "PT_DYNAMIC") {
+            .Some(span) => {
+                if span.offset != offset || size > memory {
+                    dynamic_warning(mut dynamic, "PT_DYNAMIC disagrees with its PT_LOAD mapping.")
+                    truncated = true
+                }
+            },
+            .None => { truncated = true }
+        }
+    }
+    if multiple {
+        dynamic_warning(mut dynamic, "Multiple ELF PT_DYNAMIC segments make the dynamic table ambiguous.")
+        dynamic.table = empty_span()
+        return dynamic
+    }
+    if !dynamic_seen || dynamic.table.length == 0 { return dynamic }
+    let stride = word * 2
+    let count = dynamic.table.length / stride
+    for i in 0..std.num.min(count, DYNAMIC_TAG_LIMIT) {
+        let offset = dynamic.table.offset + i * stride
+        let tag = number(data, offset, word, little)
+        dynamic.records.push(DynamicRecord { tag: tag, value: number(data, offset + word, word, little), offset: offset })
+        if tag == 0 { dynamic.complete = !truncated; break }
+    }
+    if dynamic.records.len() == 0 || dynamic.records[dynamic.records.len() - 1].tag != 0 {
+        dynamic_warning(mut dynamic, if count > DYNAMIC_TAG_LIMIT { "Dynamic table scan reached the 4,096-tag limit." } else { "ELF dynamic table has no DT_NULL terminator." })
+        if dynamic.table.length % stride != 0 { dynamic_warning(mut dynamic, "ELF dynamic table has a partial entry.") }
+    }
+    let strings = dynamic_value(mut dynamic, 5)
+    let size = dynamic_value(mut dynamic, 10)
+    match strings {
+        .Some(va) => {
+            match size {
+                .Some(length) => {
+                    if length > 0 {
+                        match dynamic_span(mut dynamic, data, va, length, "DT_STRTAB") {
+                            .Some(span) => { dynamic.strings = FileSpan { offset: span.offset, length: length } },
+                            .None => {}
+                        }
+                    } else { dynamic_warning(mut dynamic, "DT_STRSZ is zero.") }
+                },
+                .None => { dynamic_warning(mut dynamic, "DT_STRTAB has no valid DT_STRSZ.") }
+            }
+        },
+        .None => {}
+    }
+    dynamic
+}
+
+priv fn dynamic_sysv_count(mut dynamic: ElfDynamic, data: [u8], address: u64) -> Option<u64> {
+    let span = match dynamic_span(mut dynamic, data, address, 8, "DT_HASH") { .Some(value) => value, .None => return .None }
+    let buckets = number(data, span.offset, 4, dynamic.little)
+    let chains = number(data, span.offset + 4, 4, dynamic.little)
+    if buckets == 0 || chains == 0 || (buckets + chains) * 4 > span.length - 8 {
+        dynamic_warning(mut dynamic, "Invalid or truncated System V dynamic hash table.")
+        return .None
+    }
+    .Some(chains)
+}
+
+priv fn dynamic_gnu_count(mut dynamic: ElfDynamic, data: [u8], address: u64) -> Option<u64> {
+    let span = match dynamic_span(mut dynamic, data, address, 16, "DT_GNU_HASH") { .Some(value) => value, .None => return .None }
+    let buckets = number(data, span.offset, 4, dynamic.little)
+    let first = number(data, span.offset + 4, 4, dynamic.little)
+    let bloom = number(data, span.offset + 8, 4, dynamic.little)
+    let bucket_at = 16 + bloom * dynamic.word
+    let chain_at = bucket_at + buckets * 4
+    if buckets == 0 || bloom == 0 || chain_at > span.length || buckets > SYMBOL_SCAN_LIMIT {
+        dynamic_warning(mut dynamic, "Invalid, truncated or oversized GNU dynamic hash header.")
+        return .None
+    }
+    let highest: u64 = 0
+    for i in 0..buckets {
+        let index = number(data, span.offset + bucket_at + i * 4, 4, dynamic.little)
+        if index != 0 && index < first {
+            dynamic_warning(mut dynamic, "GNU dynamic hash bucket precedes its first symbol.")
+            return .None
+        }
+        highest = std.num.max(highest, index)
+    }
+    if highest == 0 { return .Some(first) }
+    let count = (span.length - chain_at) / 4
+    let start = highest - first
+    if start >= count { dynamic_warning(mut dynamic, "GNU dynamic hash chain exceeds the file-backed range."); return .None }
+    for i in start..start + std.num.min(count - start, SYMBOL_SCAN_LIMIT) {
+        if number(data, span.offset + chain_at + i * 4, 4, dynamic.little) & 1 != 0 { return .Some(first + i + 1) }
+    }
+    dynamic_warning(mut dynamic, "GNU dynamic hash chain has no bounded terminator.")
+    .None
+}
+
+priv fn dynamic_symbol_table(mut dynamic: ElfDynamic, data: [u8]) -> Option<ElfTableInfo> {
+    let address = match dynamic_value(mut dynamic, 6) { .Some(value) => value, .None => return .None }
+    let stride = match dynamic_value(mut dynamic, 11) { .Some(value) => value, .None => { dynamic_warning(mut dynamic, "DT_SYMTAB has no DT_SYMENT."); return .None } }
+    let expected = if dynamic.word == 8 { 24u64 } else { 16u64 }
+    if stride != expected || dynamic.strings.length == 0 {
+        dynamic_warning(mut dynamic, "Invalid DT_SYMENT or unavailable dynamic string table.")
+        return .None
+    }
+    let count: Option<u64> = .None
+    match dynamic_value(mut dynamic, 39) {
+        .Some(size) => {
+            if size > 0 && size % stride == 0 { count = .Some(size / stride) }
+            else { dynamic_warning(mut dynamic, "Invalid DT_SYMTABSZ.") }
+        },
+        .None => {}
+    }
+    match dynamic_value(mut dynamic, 4) {
+        .Some(hash) => {
+            match dynamic_sysv_count(mut dynamic, data, hash) {
+                .Some(value) => {
+                    match count {
+                        .Some(existing) => {
+                            if value != existing { dynamic_warning(mut dynamic, "DT_HASH and DT_SYMTABSZ disagree."); return .None }
+                        },
+                        .None => { count = .Some(value) }
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    if count == .None {
+        match dynamic_value(mut dynamic, 0x6ffffef5) {
+            .Some(hash) => { count = dynamic_gnu_count(mut dynamic, data, hash) },
+            .None => {}
+        }
+    }
+    let total = match count { .Some(value) => value, .None => { dynamic_warning(mut dynamic, "Dynamic symbol count is unavailable from a bounded hash or DT_SYMTABSZ."); return .None } }
+    if total == 0 || total > data.len() / stride {
+        dynamic_warning(mut dynamic, "Invalid or truncated dynamic symbol table size.")
+        return .None
+    }
+    let span = match dynamic_span(mut dynamic, data, address, total * stride, "DT_SYMTAB") { .Some(value) => value, .None => return .None }
+    .Some(ElfTableInfo { base: span.offset, stride: stride, count: total, strings: dynamic.strings })
+}

@@ -1,0 +1,67 @@
+namespace binarylab
+
+priv fn elf_dynamic_symbols(mut scan: SymbolScan, data: [u8]) {
+    let dynamic = read_elf_dynamic(data)
+    if dynamic.complete {
+        match dynamic_symbol_table(mut dynamic, data) {
+            .Some(table) => { scan_dynamic_symbols(mut scan, data, mut dynamic, table) },
+            .None => { symbol_warning(mut scan, "ELF has no usable section-based or dynamic symbol table.") }
+        }
+    } else {
+        symbol_warning(mut scan, "ELF has no usable section table or complete PT_DYNAMIC symbol metadata.")
+    }
+    for i in 0..dynamic.warnings.len() { symbol_warning(mut scan, dynamic.warnings[i]) }
+}
+
+priv fn scan_dynamic_symbols(mut scan: SymbolScan, data: [u8], mut dynamic: ElfDynamic, table: ElfTableInfo) {
+    let extended = empty_span()
+    match dynamic_value(mut dynamic, 34) {
+        .Some(va) => {
+            match dynamic_span(mut dynamic, data, va, table.count * 4, "DT_SYMTAB_SHNDX") {
+                .Some(span) => { extended = FileSpan { offset: span.offset, length: table.count * 4 } },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    let wide = dynamic.word == 8
+    for i in 1..table.count {
+        let at = table.base + i * table.stride
+        let info_at = at + if wide { 4u64 } else { 12u64 }
+        let info = data[info_at]
+        let bind = info >> 4
+        let kind = info & 15
+        let visibility = data[info_at + 1] & 3
+        let raw_section = number(data, info_at + 2, 2, dynamic.little)
+        let section = raw_section
+        let valid = raw_section > 0 && raw_section < 65280
+        if raw_section == 65535 {
+            if i < extended.length / 4 {
+                section = number(data, extended.offset + i * 4, 4, dynamic.little)
+                valid = section != 0
+            } else { symbol_warning(mut scan, "A dynamic symbol has an unresolved extended section index.") }
+        }
+        let value_at = at + if wide { 8u64 } else { 4u64 }
+        let value = number(data, value_at, dynamic.word, dynamic.little)
+        let size = number(data, value_at + dynamic.word, dynamic.word, dynamic.little)
+        let name = elf_read_symbol_name(mut scan, data, table.strings, number(data, at, 4, dynamic.little))
+        let target = empty_span()
+        if valid && kind != 4 && kind != 5 && kind != 6 {
+            let ambiguous = false
+            let length = if size == 0 { 1u64 } else { size }
+            match elf_va_span(data, dynamic.loads[..], dynamic.limit, value, length, mut ambiguous) {
+                .Some(span) => { target = FileSpan { offset: span.offset, length: length } },
+                .None => {
+                    if ambiguous { symbol_warning(mut scan, "A dynamic symbol has conflicting PT_LOAD mappings.") }
+                }
+            }
+        }
+        let label = if raw_section == 0 { "Undefined" } else if raw_section == 65521 { "Absolute" } else if raw_section == 65522 { "Common" } else { "Section ${section}" }
+        if collect_symbol(mut scan, SymbolEntry {
+            name: name, module: ".dynsym", category: elf_symbol_category(true, raw_section, bind, visibility),
+            detail: "${elf_symbol_type(kind)} · ${elf_binding(bind)} · ${label} · ${size} B",
+            value: hex_value(value, dynamic.word * 2), record_offset: at, record_length: table.stride,
+            target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
+        }) { return }
+    }
+}
