@@ -1,6 +1,7 @@
 namespace binarylab
 
 pub const SYMBOL_PAGE_SIZE: u64 = 64
+priv const NATIVE_SYMBOL_LIMIT: u64 = 2048
 pub const SYMBOL_SCAN_LIMIT: u64 = 131072
 priv const SYMBOL_NAME_LIMIT: u64 = 256
 priv const SYMBOL_SECTION_LIMIT: u64 = 4096
@@ -16,6 +17,7 @@ pub struct SymbolEntry {
     pub record_length: u64
     pub target_offset: u64
     pub target_length: u64
+    pub declared_size: u64
     pub function_index: u32
 }
 
@@ -33,6 +35,8 @@ priv struct SymbolScan {
     pub seen: u64
     pub category: u32
     pub query: str
+    pub page_limit: u64
+    pub file_backed_only: bool
 }
 
 @derive(Copy)
@@ -66,7 +70,8 @@ priv fn collect_symbol(mut scan: SymbolScan, move entry: SymbolEntry) -> bool {
     if scan.query != "" && !std.text.contains(entry.name, scan.query) && !std.text.contains(entry.module, scan.query) {
         return false
     }
-    if scan.page.entries.len() >= SYMBOL_PAGE_SIZE {
+    if scan.file_backed_only && (entry.target_length == 0 || entry.name == "" || entry.name == "(unnamed)" || entry.name == "(invalid name)") { return false }
+    if scan.page.entries.len() >= scan.page_limit {
         scan.page.next = position.to_u32()
         return true
     }
@@ -85,10 +90,10 @@ priv fn symbol_name(data: [u8], offset: u64, available: u64) -> Option<SymbolNam
     .Some(SymbolName { text: text, length: end - offset + if end < limit { 1u64 } else { 0u64 } })
 }
 
-pub fn inspect_symbols(data: [u8], from: u64, category: u32, query: str) -> SymbolPage {
+priv fn inspect_symbols_bounded(data: [u8], from: u64, category: u32, query: str, page_limit: u64, file_backed_only: bool) -> SymbolPage {
     let scan = SymbolScan {
         page: SymbolPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND },
-        from: from, seen: 0, category: category, query: query.clone()
+        from: from, seen: 0, category: category, query: query.clone(), page_limit: page_limit, file_backed_only: file_backed_only
     }
     if data.len() > MAX_FILE_BYTES || from > SYMBOL_SCAN_LIMIT || category > 3 || query.len() > 512 {
         symbol_warning(mut scan, "Symbol scan settings exceed the supported limits.")
@@ -101,10 +106,26 @@ pub fn inspect_symbols(data: [u8], from: u64, category: u32, query: str) -> Symb
     } else if data.len() >= 4 && std.bytes.eq(data[..4], b"\x00asm") {
         scan.page.format = "WASM"
         wasm_symbols(mut scan, data)
+    } else if mach_magic(data) {
+        scan.page.format = "Mach-O"
+        mach_symbols(mut scan, data)
     } else if data.len() >= 4 && std.bytes.eq(data[..4], b"BPS1") {
         scan.page.format = "BPS"
     }
     scan.page
+}
+
+pub fn inspect_symbols(data: [u8], from: u64, category: u32, query: str) -> SymbolPage {
+    inspect_symbols_bounded(data, from, category, query, SYMBOL_PAGE_SIZE, false)
+}
+
+@export("bl_native_symbols") pub fn export_native_symbols(data: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_symbols_bounded(data, 0, 0, "", NATIVE_SYMBOL_LIMIT, true)
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
 }
 
 @export("bl_symbols") pub fn export_symbols(data: [u8], from: u32, category: u32, query: [u8], mut out: [u8]) -> u32 {

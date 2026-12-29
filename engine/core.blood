@@ -135,3 +135,42 @@ pub fn replace_bytes(data: [u8], offset: u64, removed: u64, replacement: [u8], m
     while i > 0 && differs(a, b, i - 1) { i -= 1 }
     i.to_u32()
 }
+
+priv fn read_uleb64(data: [u8], mut cursor: u64, end: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in 0..10u64 {
+        if cursor >= end { return .None }
+        let byte = data[cursor].to_u64()
+        cursor += 1
+        if i == 9 && byte > 1 { return .None }
+        value |= (byte & 127) << (i * 7)
+        if byte < 128 { return .Some(value) }
+    }
+    .None
+}
+
+
+priv fn read_sleb(data: [u8], mut cursor: u64, end: u64, bits: u64) -> Option<i64> {
+    let value: u64 = 0
+    for i in 0..(bits + 6) / 7 {
+        if cursor >= end { return .None }
+        let byte = data[cursor].to_u64()
+        cursor += 1
+        let shift = i * 7
+        let remaining = bits - shift
+        let payload = byte & 127
+        if remaining < 7 {
+            let mask = (1u64 << remaining) - 1
+            let high = 127 ^ mask
+            let negative = payload & (1u64 << (remaining - 1)) != 0
+            if payload & high != (if negative { high } else { 0u64 }) { return .None }
+            value |= (payload & mask) << shift
+        } else { value |= payload << shift }
+        if byte & 128 == 0 {
+            let used = std.num.min(bits, shift + 7)
+            if byte & 64 != 0 && used < 64 { value |= std.u64.MAX << used }
+            return .Some(value.to_i64())
+        }
+    }
+    .None
+}

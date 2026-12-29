@@ -2,7 +2,7 @@ import { NOT_FOUND } from './engine.js';
 
 const categories = ['', 'Import', 'Export', 'Symbol'];
 
-export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel, codeView, addressView, relocationView, dynamicView, resourceView }) {
+export function setupSymbols({ rpc, getState, selectRange, reportError, element, hex, bytesLabel, codeView, nativeView, addressView, relocationView, dynamicView, resourceView, debugView }) {
     const $ = id => document.getElementById(id);
     const form = $('symbols-form');
     const status = $('symbols-status');
@@ -49,6 +49,24 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
                 target.onclick = () => selectRange(side, entry.target_offset, entry.target_length).catch(reportError);
                 row.append(target);
             }
+            if (entry.native_address) {
+                const code = element('button', 'button compact symbol-code', 'Disassemble ' + entry.native_address);
+                code.type = 'button';
+                code.onclick = () => {
+                    setMode('native');
+                    nativeView.openAddress(entry.native_address);
+                };
+                row.append(code);
+            }
+            if (entry.native_reference_address) {
+                const refs = element('button', 'button compact symbol-code', 'Find references');
+                refs.type = 'button';
+                refs.onclick = () => {
+                    setMode('native');
+                    nativeView.openReference(entry.native_reference_address);
+                };
+                row.append(refs);
+            }
             if (page.format === 'WASM' && entry.function_index !== NOT_FOUND) {
                 const code = element('button', 'button compact symbol-code', 'Open function ' + entry.function_index);
                 code.type = 'button';
@@ -61,8 +79,8 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
             nodes.push(row);
         }
         if (!nodes.length) {
-            const supported = ['ELF', 'PE', 'WASM'].includes(page.format);
-            nodes.push(element('p', 'small-note', supported ? 'No matching symbol entries.' : 'Linkage tables are available for ELF, PE and WebAssembly.'));
+            const supported = ['ELF', 'PE', 'WASM', 'Mach-O'].includes(page.format);
+            nodes.push(element('p', 'small-note', supported ? 'No matching symbol entries.' : 'Linkage tables are available for ELF, PE, Mach-O and WebAssembly.'));
         }
         results.replaceChildren(...nodes);
         if (page.warnings.length) {
@@ -99,12 +117,14 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         }
     }
 
-    function reset() {
+    function reset({ preserveNative = false, syncNative = false } = {}) {
         codeView.reset();
+        nativeView.reset({ preserveWindow: preserveNative, syncSelection: syncNative });
         addressView.reset();
         relocationView.reset();
         dynamicView.reset();
         resourceView.reset();
+        debugView.reset();
         generation++;
         pages = [0];
         next = NOT_FOUND;
@@ -121,10 +141,12 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         generation++;
         loading = false;
         codeView.setActive(active && mode === 'code');
+        nativeView.setActive(active && mode === 'native');
         addressView.setActive(active && mode === 'addresses');
         relocationView.setActive(active && mode === 'relocations');
         dynamicView.setActive(active && mode === 'dynamic');
         resourceView.setActive(active && mode === 'resources');
+        debugView.setActive(active && mode === 'debug');
         if (active) refresh();
     }
 
@@ -139,17 +161,21 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         $('structure-report').hidden = mode !== 'headers';
         $('structure-symbols').hidden = mode !== 'symbols';
         $('structure-code').hidden = mode !== 'code';
+        $('structure-native').hidden = mode !== 'native';
         $('structure-addresses').hidden = mode !== 'addresses';
         $('structure-relocations').hidden = mode !== 'relocations';
         $('structure-dynamic').hidden = mode !== 'dynamic';
         $('structure-resources').hidden = mode !== 'resources';
+        $('structure-debug').hidden = mode !== 'debug';
         generation++;
         loading = false;
         codeView.setActive(active && mode === 'code');
+        nativeView.setActive(active && mode === 'native');
         addressView.setActive(active && mode === 'addresses');
         relocationView.setActive(active && mode === 'relocations');
         dynamicView.setActive(active && mode === 'dynamic');
         resourceView.setActive(active && mode === 'resources');
+        debugView.setActive(active && mode === 'debug');
         refresh();
     }
 
@@ -178,5 +204,14 @@ export function setupSymbols({ rpc, getState, selectRange, reportError, element,
         pages.push(next);
         refresh();
     };
-    return { reset, setActive };
+    return { reset, setActive, setMode,
+        workspaceState: () => ({ ...settings }),
+        restoreWorkspaceState(value) {
+            settings = { ...value };
+            $('symbols-category').value = String(settings.category);
+            $('symbols-query').value = settings.query;
+            dirty = false;
+            reset();
+        }
+    };
 }

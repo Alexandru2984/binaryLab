@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "bash scripts/build.sh",
-    "test": "node --test tests/engine.test.js tests/bps.test.js tests/symbols.test.js tests/alignment.test.js tests/search.test.js tests/wasm-code.test.js tests/addresses.test.js tests/relocations.test.js tests/dynamic.test.js tests/resources.test.js",
-    "test:browser": "node --test tests/browser.test.js"
+    "test": "node --test tests/engine.test.js tests/bps.test.js tests/symbols.test.js tests/alignment.test.js tests/search.test.js tests/wasm-code.test.js tests/addresses.test.js tests/relocations.test.js tests/dynamic.test.js tests/resources.test.js tests/native-code.test.js tests/native-index.test.js tests/native-compare.test.js tests/native-fingerprints.test.js tests/elf-unwind.test.js tests/native-call-graph.test.js tests/native-batch-diff.test.js tests/native-arm64.test.js tests/workspace.test.js tests/advanced-analysis.test.js",
+    "test:browser": "node --test tests/browser.test.js",
+    "benchmark:native": "node scripts/benchmark-native-index.mjs"
   },
   "devDependencies": {
     "playwright": "1.66.1"

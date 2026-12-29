@@ -161,7 +161,7 @@ priv fn elf_symbol_table(mut scan: SymbolScan, data: [u8], layout: ElfSymbolLayo
             name: name, module: if dynamic { ".dynsym" } else { ".symtab" }, category: category,
             detail: "${elf_symbol_type(kind)} · ${elf_binding(bind)} · ${section_label} · ${symbol_size} B",
             value: hex_value(value, layout.word * 2), record_offset: at, record_length: stride,
-            target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
+            target_offset: target.offset, target_length: target.length, declared_size: symbol_size, function_index: NOT_FOUND
         }) { return true }
     }
     false

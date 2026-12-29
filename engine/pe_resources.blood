@@ -221,7 +221,7 @@ pub fn inspect_resources(data: [u8], from: u64, type_filter: u32, query: str) ->
     } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
         scan.page.format = "PE"
         let parser = SymbolScan { page: SymbolPage { format: "PE", entries: [], warnings: [], next: NOT_FOUND },
-            from: 0, seen: 0, category: 0, query: "" }
+            from: 0, seen: 0, category: 0, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false }
         match pe_symbol_layout(mut parser, data) {
             .Some(layout) => {
                 match pe_directory(mut parser, data, layout, 2, 16) {

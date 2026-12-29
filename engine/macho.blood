@@ -1,0 +1,326 @@
+namespace binarylab
+
+priv const MACH_COMMAND_LIMIT: u64 = 512
+priv const MACH_SECTION_LIMIT: u64 = 512
+
+@derive(Copy)
+priv struct MachHeader {
+    pub wide: bool
+    pub little: bool
+    pub size: u64
+    pub machine: u64
+    pub kind: u64
+}
+
+priv fn mach_header(data: [u8]) -> Option<MachHeader> {
+    if data.len() < 4 { return .None }
+    let magic = number(data, 0, 4, true)
+    let wide = magic == 0xfeedfacf || magic == 0xcffaedfe
+    let little = magic == 0xfeedface || magic == 0xfeedfacf
+    if !little && magic != 0xcefaedfe && magic != 0xcffaedfe { return .None }
+    let size = if wide { 32u64 } else { 28u64 }
+    if data.len() < size { return .None }
+    .Some(MachHeader { wide: wide, little: little, size: size, machine: number(data, 4, 4, little), kind: number(data, 12, 4, little) })
+}
+
+priv fn mach_magic(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    let magic = number(data, 0, 4, true)
+    magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe
+}
+
+priv fn mach_cpu(cpu: u64) -> str {
+    match cpu { 7 => "x86", 12 => "ARM", 0x01000007 => "x86-64", 0x0100000c => "ARM64", _ => "CPU ${hex_value(cpu, 8)}" }
+}
+
+priv fn mach_commands(data: [u8], header: MachHeader, mut warnings: Vec<str>) -> Vec<FileSpan> {
+    let commands: Vec<FileSpan> = []
+    let count = number(data, 16, 4, header.little)
+    let length = number(data, 20, 4, header.little)
+    if !contains_range(data, header.size, length) { image_warning(mut warnings, "Truncated Mach-O load command table."); return commands }
+    let end = header.size + length
+    let at = header.size
+    if count > MACH_COMMAND_LIMIT { image_warning(mut warnings, "Only the first 512 Mach-O load commands are scanned.") }
+    for i in 0..std.num.min(count, MACH_COMMAND_LIMIT) {
+        if at > end || end - at < 8 { image_warning(mut warnings, "Truncated Mach-O load command."); break }
+        let size = number(data, at + 4, 4, header.little)
+        if size < 8 || size > end - at || size % (if header.wide { 8u64 } else { 4u64 }) != 0 {
+            image_warning(mut warnings, "Invalid Mach-O load command size."); break
+        }
+        commands.push(FileSpan { offset: at, length: size })
+        at += size
+    }
+    if count <= MACH_COMMAND_LIMIT && commands.len() == count && at != end { image_warning(mut warnings, "Mach-O load commands do not cover the declared table.") }
+    commands
+}
+
+priv struct MachSection {
+    pub name: str
+    pub segment: str
+    pub address: u64
+    pub size: u64
+    pub offset: u64
+    pub backed: bool
+    pub code: bool
+}
+
+priv struct MachImage {
+    pub ranges: Vec<ImageRange>
+    pub sections: Vec<MachSection>
+    pub base: u64
+    pub has_base: bool
+    pub sections_reliable: bool
+    pub entry: str
+}
+
+priv fn mach_image(data: [u8], header: MachHeader, commands: [FileSpan], mut warnings: Vec<str>) -> MachImage {
+    let image = MachImage { ranges: [], sections: [], base: 0, has_base: false, sections_reliable: true, entry: "" }
+    let word = if header.wide { 8u64 } else { 4u64 }
+    let segment_size = if header.wide { 72u64 } else { 56u64 }
+    let section_size = if header.wide { 80u64 } else { 68u64 }
+    let text_offset: u64 = 0
+    let text_size: u64 = 0
+    let entry_offset: u64 = 0
+    let has_entry = false
+    for command in commands {
+        let at = command.offset
+        let kind = number(data, at, 4, header.little)
+        if kind == 0x80000028 && command.length >= 24 {
+            if has_entry { image_warning(mut warnings, "Multiple Mach-O entry commands.") }
+            else { entry_offset = number(data, at + 8, 8, header.little); has_entry = true }
+        }
+        if kind != (if header.wide { 0x19u64 } else { 1u64 }) { continue }
+        if command.length < segment_size { image.sections_reliable = false; image_warning(mut warnings, "Truncated Mach-O segment command."); continue }
+        let name = printable_name(data, at + 8, 16)
+        let va = number(data, at + 24, word, header.little)
+        let virtual_size = number(data, at + 24 + word, word, header.little)
+        let file_offset = number(data, at + 24 + word * 2, word, header.little)
+        let file_size = number(data, at + 24 + word * 3, word, header.little)
+        let prot = number(data, at + 28 + word * 4, 4, header.little)
+        let count = number(data, at + 32 + word * 4, 4, header.little)
+        if count > (command.length - segment_size) / section_size { image.sections_reliable = false; image_warning(mut warnings, "Mach-O segment has a truncated section array."); continue }
+        let limit = if header.wide { std.u64.MAX } else { 4294967295u64 }
+        if !address_fits(va, std.num.max(virtual_size, file_size), limit) || !address_fits(file_offset, file_size, std.u64.MAX) {
+            image.sections_reliable = false; image_warning(mut warnings, "Mach-O segment exceeds address bounds."); continue
+        }
+        image.ranges.push(ImageRange { name: name.clone(), permissions: address_permissions(prot & 1 != 0, prot & 2 != 0, prot & 4 != 0), va: va, rva: 0,
+            memory_size: virtual_size, raw_offset: file_offset, raw_size: file_size, raw_valid: true, record: command })
+        if name == "__TEXT" && !image.has_base {
+            image.base = va; image.has_base = true; text_offset = file_offset; text_size = std.num.min(file_size, virtual_size)
+        }
+        if count > MACH_SECTION_LIMIT - image.sections.len() { image_warning(mut warnings, "Only the first 512 Mach-O sections are scanned.") }
+        for i in 0..std.num.min(count, MACH_SECTION_LIMIT - image.sections.len()) {
+            let p = at + segment_size + i * section_size
+            let address = number(data, p + 32, word, header.little)
+            let size = number(data, p + 32 + word, word, header.little)
+            let offset = number(data, p + 32 + 2 * word, 4, header.little)
+            let flags = number(data, p + 48 + 2 * word, 4, header.little)
+            let section_type = flags & 255
+            let zero = section_type == 1 || section_type == 12 || section_type == 18
+            let mapped = address >= va && address - va <= virtual_size && size <= virtual_size - (address - va) && offset >= file_offset && offset - file_offset == address - va && offset - file_offset <= file_size && size <= file_size - (offset - file_offset)
+            let backed = !zero && contains_range(data, offset, size) && (header.kind == 1 || header.kind == 10 || mapped)
+            if !zero && !backed { image_warning(mut warnings, "A Mach-O section has missing or inconsistent file backing.") }
+            image.sections.push(MachSection { name: printable_name(data, p, 16), segment: printable_name(data, p + 16, 16), address: address,
+                size: size, offset: offset, backed: backed, code: backed && prot & 4 != 0 && flags & 0x80000400 != 0 })
+        }
+    }
+    if has_entry && image.has_base && entry_offset >= text_offset && entry_offset - text_offset < text_size && entry_offset < data.len() {
+        let delta = entry_offset - text_offset
+        if address_fits(image.base, delta + 1, std.u64.MAX) { image.entry = hex_value(image.base + delta, word * 2) }
+    }
+    image
+}
+
+priv fn mach_command_name(kind: u64) -> str {
+    match kind {
+        1 => "LC_SEGMENT", 2 => "LC_SYMTAB", 11 => "LC_DYSYMTAB", 12 => "LC_LOAD_DYLIB", 13 => "LC_ID_DYLIB", 14 => "LC_LOAD_DYLINKER",
+        0x19 => "LC_SEGMENT_64", 0x1b => "LC_UUID", 0x1d => "LC_CODE_SIGNATURE", 0x22 => "LC_DYLD_INFO", 0x80000022 => "LC_DYLD_INFO_ONLY",
+        0x26 => "LC_FUNCTION_STARTS", 0x29 => "LC_DATA_IN_CODE", 0x80000028 => "LC_MAIN", 0x32 => "LC_BUILD_VERSION", 0x80000033 => "LC_DYLD_EXPORTS_TRIE",
+        0x80000034 => "LC_DYLD_CHAINED_FIXUPS", 0x8000001c => "LC_RPATH", _ => "Load command ${hex_value(kind, 8)}"
+    }
+}
+
+priv fn mach_inspect(mut report: Report, data: [u8]) {
+    report.format = "Mach-O"
+    let header = match mach_header(data) { .Some(value) => value, .None => { report.warnings.push("Truncated Mach-O header."); return } }
+    report.summary = "Mach-O ${if header.wide { "64-bit" } else { "32-bit" }} · ${mach_cpu(header.machine)} · ${if header.little { "little endian" } else { "big endian" }}"
+    field(mut report, "Magic", data, 0, 4, header.little)
+    field(mut report, "Machine", data, 4, 4, header.little)
+    field(mut report, "CPU subtype", data, 8, 4, header.little)
+    field(mut report, "Type", data, 12, 4, header.little)
+    field(mut report, "Load command count", data, 16, 4, header.little)
+    field(mut report, "Load command bytes", data, 20, 4, header.little)
+    field(mut report, "Flags", data, 24, 4, header.little)
+    if header.wide { field(mut report, "Reserved", data, 28, 4, header.little) }
+    add_region(mut report, data, "Mach-O header", "Header", "", 0, header.size, true)
+    let commands = mach_commands(data, header, mut report.warnings)
+    let image = mach_image(data, header, commands, mut report.warnings)
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        let detail = ""
+        if kind == 12 || kind == 13 || kind == 14 || kind == 0x80000018 || kind == 0x8000001c || kind == 0x8000001f || kind == 0x80000023 {
+            if command.length >= 12 {
+                let offset = number(data, command.offset + 8, 4, header.little)
+                if offset >= 12 && offset < command.length { detail = printable_name(data, command.offset + offset, command.length - offset) }
+            }
+        }
+        add_region(mut report, data, mach_command_name(kind), "Load command", detail, command.offset, command.length, true)
+    }
+    for range in image.ranges {
+        add_region(mut report, data, range.name, "Segment", "${range.permissions} · VA ${hex_value(range.va, 16)}", range.raw_offset, range.raw_size, range.raw_size > 0)
+    }
+    for section in image.sections {
+        let code = if section.code { hex_value(section.address, 16) } else { "" }
+        add_region_with_code(mut report, data, "${section.segment},${section.name}", "Section", "VA ${hex_value(section.address, 16)}", section.offset, section.size, section.backed, code)
+    }
+}
+
+priv fn mach_fat_magic(data: [u8]) -> bool {
+    if data.len() < 8 { return false }
+    let magic = number(data, 0, 4, false)
+    let count = number(data, 4, 4, magic == 0xbebafeca || magic == 0xbfbafeca)
+    if (magic != 0xcafebabe && magic != 0xcafebabf && magic != 0xbebafeca && magic != 0xbfbafeca) || count == 0 || count > 64 { return false }
+    // CAFEBABE also identifies Java class files. Require a plausible first CPU
+    // field before interpreting the shared magic as an Apple container.
+    if data.len() < 12 { return true }
+    let cpu = number(data, 8, 4, magic == 0xbebafeca || magic == 0xbfbafeca) & 0x00ffffff
+    cpu == 6 || cpu == 7 || cpu == 8 || cpu == 10 || cpu == 11 || cpu == 12 || cpu == 13 || cpu == 14 || cpu == 15 || cpu == 16 || cpu == 18
+}
+
+priv fn mach_fat_inspect(mut report: Report, data: [u8]) {
+    report.format = "Mach-O Universal"
+    let magic = number(data, 0, 4, false)
+    let wide = magic == 0xcafebabf || magic == 0xbfbafeca
+    let little = magic == 0xbebafeca || magic == 0xbfbafeca
+    let count = number(data, 4, 4, little)
+    let stride = if wide { 32u64 } else { 20u64 }
+    let word = if wide { 8u64 } else { 4u64 }
+    report.summary = "Universal binary · ${count} architectures"
+    field(mut report, "Magic", data, 0, 4, little)
+    field(mut report, "Architecture count", data, 4, 4, little)
+    let table_end = 8 + count * stride
+    if !contains_range(data, 0, table_end) { report.warnings.push("Truncated universal architecture table."); return }
+    add_region(mut report, data, "Universal architecture table", "Table", "", 0, table_end, true)
+    for i in 0..count {
+        let at = 8 + i * stride
+        let cpu = number(data, at, 4, little)
+        let subtype = number(data, at + 4, 4, little)
+        let offset = number(data, at + 8, word, little)
+        let size = number(data, at + 8 + word, word, little)
+        let align = number(data, at + 8 + word * 2, 4, little)
+        let valid = offset >= table_end && size > 0 && contains_range(data, offset, size) && align < 64
+        if valid { valid = offset % (1u64 << align) == 0 }
+        if valid {
+            for j in 0..count {
+                if j == i { continue }
+                let other = 8 + j * stride
+                let begin = number(data, other + 8, word, little)
+                let length = number(data, other + 8 + word, word, little)
+                if contains_range(data, begin, length) && begin < offset + size && offset < begin + length { valid = false; break }
+            }
+        }
+        if valid {
+            match mach_header(data[offset..offset + size]) {
+                .Some(header) => { if header.machine != cpu || number(data, offset + 8, 4, header.little) != subtype { valid = false } },
+                .None => { valid = false }
+            }
+        }
+        if !valid { image_warning(mut report.warnings, "Invalid, overlapping or mismatched universal slice.") }
+        add_region(mut report, data, mach_cpu(cpu), "Slice", "Architecture #${i} · subtype ${hex_value(subtype, 8)}", offset, size, valid)
+    }
+}
+
+priv fn mach_address_map(mut scan: AddressScan, data: [u8]) {
+    scan.report.format = "Mach-O"
+    let header = match mach_header(data) { .Some(value) => value, .None => { address_warning(mut scan, "Truncated Mach-O header."); return } }
+    if header.kind != 2 && header.kind != 6 && header.kind != 8 { address_warning(mut scan, "Mach-O virtual mapping requires a linked executable, dylib or bundle."); return }
+    scan.width = if header.wide { 16u64 } else { 8u64 }
+    scan.report.address_bits = (scan.width * 4).to_u32()
+    scan.limit = if header.wide { std.u64.MAX } else { 4294967295u64 }
+    scan.report.supported = true
+    let commands = mach_commands(data, header, mut scan.report.warnings)
+    let image = mach_image(data, header, commands, mut scan.report.warnings)
+    if image.has_base { scan.report.image_base = hex_value(image.base, scan.width) }
+    scan.report.entry_va = image.entry.clone()
+    for range in image.ranges { address_region(mut scan, data, range) }
+}
+
+priv fn mach_symbols(mut scan: SymbolScan, data: [u8]) {
+    let header = match mach_header(data) { .Some(value) => value, .None => { symbol_warning(mut scan, "Truncated Mach-O header."); return } }
+    let commands = mach_commands(data, header, mut scan.page.warnings)
+    let image = mach_image(data, header, commands, mut scan.page.warnings)
+    let word = if header.wide { 8u64 } else { 4u64 }
+    let stride = 8 + word
+    for command in commands {
+        let at = command.offset
+        if number(data, at, 4, header.little) != 2 || command.length < 24 { continue }
+        let start = number(data, at + 8, 4, header.little)
+        let count = number(data, at + 12, 4, header.little)
+        let strings = number(data, at + 16, 4, header.little)
+        let string_size = number(data, at + 20, 4, header.little)
+        if !contains_range(data, start, count * stride) || !contains_range(data, strings, string_size) { symbol_warning(mut scan, "Invalid Mach-O symbol or string table."); continue }
+        if count > SYMBOL_SCAN_LIMIT { symbol_warning(mut scan, "Only the first 131,072 Mach-O symbols are scanned.") }
+        for i in 0..std.num.min(count, SYMBOL_SCAN_LIMIT) {
+            let p = start + i * stride
+            let index = number(data, p, 4, header.little)
+            let flags = data[p + 4]
+            let section = data[p + 5].to_u64()
+            if flags & 0xe0 != 0 || index >= string_size { continue }
+            let symbol_type = flags & 14
+            let name = match symbol_name(data, strings + index, string_size - index) { .Some(found) => found.text, .None => "(invalid name)" }
+            let value = number(data, p + 8, word, header.little)
+            let target = empty_span()
+            let detail = if symbol_type == 0 { "Undefined" } else { "Symbol" }
+            if image.sections_reliable && symbol_type == 14 && section > 0 && section <= image.sections.len() {
+                let s = image.sections[section - 1]
+                detail = "${if s.code { "Code" } else { "Data" }} · ${s.segment},${s.name}"
+                if s.backed && value >= s.address && value - s.address < s.size { target = FileSpan { offset: s.offset + value - s.address, length: 1 } }
+            }
+            let category = if flags & 1 != 0 { if symbol_type == 0 { 1u32 } else { 2u32 } } else { 3u32 }
+            if collect_symbol(mut scan, SymbolEntry { name: name, module: "", category: category, detail: detail, value: hex_value(value, word * 2),
+                record_offset: p, record_length: stride, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND }) { return }
+        }
+        return
+    }
+}
+
+@derive(std.Json)
+pub struct MachStarts {
+    pub addresses: Vec<str>
+    pub warnings: Vec<str>
+}
+
+priv fn mach_starts(data: [u8]) -> MachStarts {
+    let report = MachStarts { addresses: [], warnings: [] }
+    let header = match mach_header(data) { .Some(value) => value, .None => return report }
+    let commands = mach_commands(data, header, mut report.warnings)
+    let image = mach_image(data, header, commands, mut report.warnings)
+    if !image.has_base { return report }
+    for command in commands {
+        let at = command.offset
+        if number(data, at, 4, header.little) != 0x26 || command.length < 16 { continue }
+        let cursor = number(data, at + 8, 4, header.little)
+        let size = number(data, at + 12, 4, header.little)
+        if size > 1048576 || !contains_range(data, cursor, size) { image_warning(mut report.warnings, "Invalid Mach-O function-starts range."); return report }
+        let end = cursor + size
+        let address = image.base
+        while cursor < end && report.addresses.len() < 16384 {
+            let delta = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { image_warning(mut report.warnings, "Malformed Mach-O function-start delta."); return report } }
+            if delta == 0 { return report }
+            if delta > std.u64.MAX - address { image_warning(mut report.warnings, "Mach-O function-start address overflows."); return report }
+            address += delta
+            report.addresses.push(hex_value(address, 16))
+        }
+        image_warning(mut report.warnings, "Mach-O function starts are truncated or reached the scan limit.")
+        return report
+    }
+    report
+}
+
+@export("bl_mach_starts") pub fn export_mach_starts(data: [u8], mut out: [u8]) -> u32 {
+    let encoded = std.json.encode(mach_starts(data))
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

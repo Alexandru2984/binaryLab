@@ -34,36 +34,12 @@ pub struct WasmCodePage {
     pub warnings: Vec<str>
 }
 
-priv fn wasm_signed(data: [u8], mut cursor: u64, end: u64, bits: u64) -> Option<i64> {
-    let value: u64 = 0
-    for i in 0..(bits + 6) / 7 {
-        if cursor >= end { return .None }
-        let byte = data[cursor].to_u64()
-        cursor += 1
-        let shift = i * 7
-        let remaining = bits - shift
-        let payload = byte & 127
-        if remaining < 7 {
-            let mask = (1u64 << remaining) - 1
-            let high = 127 ^ mask
-            let negative = payload & (1u64 << (remaining - 1)) != 0
-            if payload & high != (if negative { high } else { 0u64 }) { return .None }
-            value |= (payload & mask) << shift
-        } else { value |= payload << shift }
-        if byte & 128 == 0 {
-            let used = std.num.min(bits, shift + 7)
-            if byte & 64 != 0 && used < 64 { value |= std.u64.MAX << used }
-            return .Some(value.to_i64())
-        }
-    }
-    .None
-}
 
 priv fn wasm_heap_type(data: [u8], mut cursor: u64, end: u64) -> Option<str> {
     if cursor >= end { return .None }
     let heap = wasm_heap_name(data[cursor])
     if heap != "" { cursor += 1; return .Some(heap) }
-    match wasm_signed(data, mut cursor, end, 33) {
+    match read_sleb(data, mut cursor, end, 33) {
         .Some(index) => { if index >= 0 { .Some("type ${index}") } else { .None } },
         .None => .None
     }
@@ -76,7 +52,7 @@ priv fn wasm_block_type(data: [u8], mut cursor: u64, end: u64) -> Option<str> {
     if code == 99 || code == 100 || code >= 105 && code <= 116 || code >= 123 && code <= 127 {
         return wasm_link_type(data, mut cursor, end, false)
     }
-    match wasm_signed(data, mut cursor, end, 33) {
+    match read_sleb(data, mut cursor, end, 33) {
         .Some(index) => { if index >= 0 { .Some("type ${index}") } else { .None } },
         .None => .None
     }
@@ -100,7 +76,7 @@ priv fn wasm_memory_arg(data: [u8], mut cursor: u64) -> Option<str> {
     if flags & 64 != 0 {
         memory = match wasm_link_u32(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
     }
-    let offset = match wasm_link_u64(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
+    let offset = match read_uleb64(data, mut cursor, data.len()) { .Some(value) => value, .None => return .None }
     let align = flags & 63
     .Some("memory ${memory} align_exp=${align} offset=${offset}")
 }
@@ -219,7 +195,7 @@ priv fn wasm_scalar_args(data: [u8], mut cursor: u64, code: u8, mut target: u32)
         28 => wasm_typed_select(data, mut cursor),
         31 => wasm_try_table(data, mut cursor),
         65 | 66 => {
-            match wasm_signed(data, mut cursor, data.len(), if code == 65 { 32u64 } else { 64u64 }) {
+            match read_sleb(data, mut cursor, data.len(), if code == 65 { 32u64 } else { 64u64 }) {
                 .Some(value) => .Some("${value}"), .None => .None
             }
         }

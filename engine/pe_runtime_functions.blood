@@ -1,0 +1,152 @@
+namespace binarylab
+
+@derive(std.Json)
+pub struct PeRuntimeFunction {
+    pub begin_rva: u64
+    pub end_rva: u64
+    pub unwind_rva: u64
+    pub record_offset: u64
+    pub record_rva: u64
+    pub record_length: u64
+    pub unwind_offset: u64
+    pub unwind_length: u64
+    pub source: str
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+@derive(std.Json)
+pub struct PeRuntimeReport {
+    pub entries: Vec<PeRuntimeFunction>
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+priv struct Arm64RuntimeLength {
+    pub code_length: u64
+    pub metadata: FileSpan
+}
+
+// ARM64 full unwind metadata encodes a function length in 4-byte words.
+// Validate the declared header, epilog array, unwind words and handler RVA
+// backing without interpreting any unwind operations or language-specific data.
+priv fn pe_arm64_xdata(data: [u8], layout: PeSymbolLayout, rva: u64) -> Option<Arm64RuntimeLength> {
+    if rva == 0 || rva & 3 != 0 { return .None }
+    let span = match pe_rva_resolve(data, layout, rva, 4, true) { .Some(value) => value, .None => return .None }
+    let header = number(data, span.offset, 4, true)
+    let words = header & 0x3ffff
+    if words == 0 || (header >> 18) & 3 != 0 { return .None }
+    let epilogs = (header >> 22) & 31
+    let codes = (header >> 27) & 31
+    let header_size: u64 = 4
+    if epilogs == 0 && codes == 0 {
+        if span.length < 8 { return .None }
+        let extended = number(data, span.offset + 4, 4, true)
+        if extended >> 24 != 0 { return .None }
+        epilogs = extended & 65535
+        codes = (extended >> 16) & 255
+        header_size = 8
+    }
+    let single = header & (1u64 << 21) != 0
+    if single && epilogs >= codes * 4 { return .None }
+    let metadata_size = header_size + (if single { 0u64 } else { epilogs * 4 }) + codes * 4 + (if header & (1u64 << 20) != 0 { 4u64 } else { 0u64 })
+    if !address_fits(rva, metadata_size, 4294967295) { return .None }
+    let full = match pe_rva_resolve(data, layout, rva, metadata_size, true) { .Some(value) => value, .None => return .None }
+    if full.offset != span.offset { return .None }
+    .Some(Arm64RuntimeLength { code_length: words * 4, metadata: FileSpan { offset: full.offset, length: metadata_size } })
+}
+
+// AMD64 and ARM64 have distinct exception-directory record layouts. This
+// enumerates declared ranges only; unwind operations are not interpreted.
+priv fn pe_runtime_functions(data: [u8]) -> PeRuntimeReport {
+    let scan = SymbolScan {
+        page: SymbolPage { format: "PE", entries: [], warnings: [], next: NOT_FOUND },
+        from: 0, seen: 0, category: 0, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false
+    }
+    let report = PeRuntimeReport { entries: [], warnings: [] }
+    if data.len() > MAX_FILE_BYTES || data.len() < 64 || !std.bytes.eq(data[..2], b"MZ") { return report }
+    let p = number(data, 60, 4, true)
+    let layout = match pe_symbol_layout(mut scan, data) {
+        .Some(value) => value,
+        .None => { report.warnings = scan.page.warnings; return report }
+    }
+    let machine = number(data, p + 4, 2, true)
+    if layout.width != 8 || (machine != 0x8664 && machine != 0xaa64) { return report }
+    let arm = machine == 0xaa64
+    let stride = if arm { 8u64 } else { 12u64 }
+    let directory = match pe_directory(mut scan, data, layout, 3, stride) {
+        .Some(value) => value,
+        .None => { report.warnings = scan.page.warnings; return report }
+    }
+    if !address_fits(directory.rva, directory.length, 4294967295) {
+        symbol_warning(mut scan, "The PE exception directory exceeds the RVA address space.")
+        report.warnings = scan.page.warnings
+        return report
+    }
+    if directory.length % stride != 0 { symbol_warning(mut scan, "The PE exception directory contains a partial runtime function record.") }
+    let count = directory.length / stride
+    if count > 16384 { symbol_warning(mut scan, "Only the first 16,384 PE runtime function records are scanned.") }
+    for i in 0..std.num.min(count, 16384u64) {
+        let at = directory.offset + i * stride
+        let begin = number(data, at, 4, true)
+        let second = number(data, at + 4, 4, true)
+        let length: u64 = 0
+        let unwind: u64 = 0
+        let metadata = empty_span()
+        let source = "PE runtime function"
+        if arm {
+            if begin == 0 && second == 0 { continue }
+            if begin == 0 || begin & 3 != 0 { symbol_warning(mut scan, "An invalid ARM64 PE runtime function address was skipped."); continue }
+            let flag = second & 3
+            if flag == 3 {
+                symbol_warning(mut scan, "An ARM64 PE jump-island link has no declared function length.")
+                continue
+            }
+            if flag == 0 {
+                unwind = second
+                match pe_arm64_xdata(data, layout, unwind) {
+                    .Some(found) => { length = found.code_length; metadata = found.metadata; source = "PE ARM64 .xdata" }
+                    .None => { symbol_warning(mut scan, "Invalid or truncated ARM64 PE .xdata record."); continue }
+                }
+            } else {
+                length = ((second >> 2) & 2047) * 4
+                source = if flag == 1 { "PE ARM64 packed unwind" } else { "PE ARM64 unwind fragment" }
+            }
+            if length == 0 || !address_fits(begin, length, 4294967295) {
+                symbol_warning(mut scan, "An ARM64 PE runtime function has invalid declared bounds."); continue
+            }
+        } else {
+            let end = second
+            unwind = number(data, at + 8, 4, true)
+            if begin == 0 && end == 0 && unwind == 0 { continue }
+            if begin == 0 || end <= begin || unwind == 0 {
+                symbol_warning(mut scan, "An invalid PE runtime function record was skipped."); continue
+            }
+            match pe_rva_resolve(data, layout, unwind, 1, true) {
+                .Some(found) => { metadata = FileSpan { offset: found.offset, length: 1 } }
+                .None => { symbol_warning(mut scan, "A PE runtime function has no file-backed unwind address."); continue }
+            }
+            length = end - begin
+        }
+        match pe_rva_resolve(data, layout, begin, length, true) {
+            .Some(span) => {
+                report.entries.push(PeRuntimeFunction {
+                    begin_rva: begin, end_rva: begin + length, unwind_rva: unwind,
+                    record_offset: at, record_rva: directory.rva + i * stride, record_length: stride,
+                    unwind_offset: metadata.offset, unwind_length: metadata.length, source: source.clone(), target_offset: span.offset, target_length: length
+                })
+            }
+            .None => { symbol_warning(mut scan, "A PE runtime function has no unambiguous file backing.") }
+        }
+    }
+    report.warnings = scan.page.warnings
+    report
+}
+
+@export("bl_pe_runtime_functions") pub fn export_pe_runtime_functions(data: [u8], mut out: [u8]) -> u32 {
+    let encoded = std.json.encode(pe_runtime_functions(data))
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

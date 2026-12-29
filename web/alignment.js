@@ -14,7 +14,7 @@ function previewLabel(bytes, total) {
     return hex + (bytes.length < total ? ' …' : '');
 }
 
-export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChange, reportError, onHighlightChanged, element, hex, bytesLabel }) {
+export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChange, reportError, onHighlightChanged, element, hex, bytesLabel, nativeComparison }) {
     const $ = id => document.getElementById(id);
     const status = $('alignment-status');
     const summary = $('alignment-summary');
@@ -50,6 +50,7 @@ export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChang
     }
 
     function updateControls() {
+        nativeComparison.updateControls();
         const entry = hunk();
         const unavailable = loading || getBusy() || !entry || !isAligned();
         $('alignment-jump-a').disabled = unavailable || !entry?.a_length;
@@ -170,7 +171,8 @@ export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChang
         }
     }
 
-    function reset() {
+    function reset({ preserveCode = false } = {}) {
+        nativeComparison.reset({ preserve: preserveCode });
         generation++;
         previewVersion++;
         report = null;
@@ -189,6 +191,7 @@ export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChang
         if (active === value) return;
         const wasAligned = isAligned();
         active = value;
+        nativeComparison.setActive(active && mode === 'code');
         generation++;
         previewVersion++;
         loading = false;
@@ -208,6 +211,9 @@ export function setupAlignment({ rpc, getState, getBusy, selectRange, applyChang
             }
             $('offset-comparison').hidden = mode !== 'offset';
             $('aligned-comparison').hidden = mode !== 'aligned';
+            $('native-comparison').hidden = mode !== 'code';
+            $('bps-comparison-controls').hidden = mode === 'code';
+            nativeComparison.setActive(active && mode === 'code');
             generation++;
             previewVersion++;
             loading = false;

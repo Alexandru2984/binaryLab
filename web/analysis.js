@@ -255,5 +255,15 @@ export function setupAnalysis({ rpc, getState, selectRange, reportError, element
         refresh();
     };
 
-    return { reset, setActive };
+    return { reset, setActive,
+        workspaceState: () => ({ ...settings }),
+        restoreWorkspaceState(value) {
+            settings = { ...value };
+            $('strings-encoding').value = String(settings.encoding);
+            $('strings-minimum').value = String(settings.minimum);
+            $('strings-query').value = settings.query;
+            settingsChanged = false;
+            reset();
+        }
+    };
 }

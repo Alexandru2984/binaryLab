@@ -88,7 +88,7 @@ priv fn wasm_function_names(data: [u8], span: FileSpan, mut entries: [WasmFuncti
 pub fn wasm_functions(data: [u8], from: u64, query: str) -> WasmFunctionPage {
     let scan = SymbolScan {
         page: SymbolPage { format: "WASM", entries: [], warnings: [], next: NOT_FOUND },
-        from: 0, seen: 0, category: 2, query: ""
+        from: 0, seen: 0, category: 2, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false
     }
     let page = WasmFunctionPage { functions: [], warnings: [], total: 0, next: NOT_FOUND }
     if data.len() < 8 || data.len() > MAX_FILE_BYTES || !std.bytes.eq(data[..4], b"\x00asm") || number(data, 4, 4, true) != 1 {
