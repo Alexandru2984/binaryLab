@@ -1,0 +1,452 @@
+namespace binarylab
+
+priv const EH_MAX_BYTES: u64 = 16777216
+priv const EH_MAX_RECORDS: u64 = 32768
+priv const EH_MAX_FDES: u64 = 16384
+
+@derive(std.Json)
+pub struct ElfUnwindFunction {
+    pub begin_va: str
+    pub record_va: str
+    pub record_offset: u64
+    pub record_length: u64
+    pub cie_offset: u64
+    pub cie_length: u64
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+@derive(std.Json)
+pub struct ElfUnwindReport {
+    pub source: str
+    pub entries: Vec<ElfUnwindFunction>
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+priv struct EhSpan {
+    pub va: u64
+    pub offset: u64
+    pub length: u64
+    pub executable: bool
+}
+
+// A virtual interval must have a single PT_LOAD owner, including overlap with
+// zero-filled or truncated portions of another segment.
+priv fn eh_mapped_span(data: [u8], loads: [ImageRange], address: u64, needed: u64) -> Option<EhSpan> {
+    if needed == 0 || !address_fits(address, needed, std.u64.MAX) { return .None }
+    let found = EhSpan { va: address, offset: 0, length: 0, executable: false }
+    let owners: u64 = 0
+    for i in 0..loads.len() {
+        let load = loads[i]
+        if load.memory_size == 0 || address < load.va || address - load.va >= load.memory_size { continue }
+        owners += 1
+        if owners > 1 { return .None }
+        let delta = address - load.va
+        if !address_fits(load.va, load.memory_size, std.u64.MAX) || delta >= load.raw_size || load.raw_offset > data.len() || delta > data.len() - load.raw_offset { return .None }
+        let offset = load.raw_offset + delta
+        let available = std.num.min(load.memory_size - delta, std.num.min(load.raw_size - delta, data.len() - offset))
+        found = EhSpan { va: address, offset: offset, length: available, executable: std.bytes.of_str(load.permissions)[2] == 88 }
+    }
+    if owners != 1 { return .None }
+    for i in 0..loads.len() {
+        let load = loads[i]
+        if load.memory_size != 0 && load.va > address && load.va - address < found.length { found.length = load.va - address }
+    }
+    if needed > found.length { .None } else { .Some(found) }
+}
+
+// Locate the named, allocated section through the validated section table.
+priv fn eh_frame_section(data: [u8], loads: [ImageRange], mut warnings: Vec<str>) -> Option<EhSpan> {
+    let scan = SymbolScan {
+        page: SymbolPage { format: "ELF", entries: [], warnings: [], next: NOT_FOUND },
+        from: 0, seen: 0, category: 0, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false
+    }
+    let layout = match elf_section_layout(mut scan, data) { .Some(value) => value, .None => return .None }
+    let strindex = number(data, 62, 2, true)
+    if strindex == 65535 { strindex = number(data, layout.sections + 40, 4, true) }
+    if strindex == 0 || strindex >= layout.count { return .None }
+    let strings = layout.sections + strindex * layout.stride
+    let strbase = number(data, strings + 24, 8, true)
+    let strsize = number(data, strings + 32, 8, true)
+    if number(data, strings + 4, 4, true) != 3 || number(data, strings + 8, 8, true) & 2048 != 0 || !contains_range(data, strbase, strsize) { return .None }
+    let found = EhSpan { va: 0, offset: 0, length: 0, executable: false }
+    for i in 1..std.num.min(layout.count, SYMBOL_SECTION_LIMIT) {
+        let at = layout.sections + i * layout.stride
+        let name = number(data, at, 4, true)
+        if name >= strsize || strsize - name < 10 || !std.bytes.eq(data[strbase + name..strbase + name + 10], b".eh_frame\x00") { continue }
+        let kind = number(data, at + 4, 4, true)
+        let flags = number(data, at + 8, 8, true)
+        let va = number(data, at + 16, 8, true)
+        let offset = number(data, at + 24, 8, true)
+        let length = number(data, at + 32, 8, true)
+        if length == 0 || (kind != 1 && kind != 0x70000001) || flags & 2 == 0 || flags & 2048 != 0 || !contains_range(data, offset, length) {
+            image_warning(mut warnings, "An ELF .eh_frame section has invalid or unsupported backing.")
+            continue
+        }
+        let mapped = match eh_mapped_span(data, loads, va, length) { .Some(value) => value, .None => {
+            image_warning(mut warnings, "An ELF .eh_frame section has no unambiguous virtual backing."); continue
+        } }
+        if mapped.offset != offset { image_warning(mut warnings, "An ELF .eh_frame section disagrees with its PT_LOAD mapping."); continue }
+        if found.length != 0 { image_warning(mut warnings, "Multiple ELF .eh_frame sections are ambiguous."); return .None }
+        found = EhSpan { va: va, offset: offset, length: length, executable: mapped.executable }
+    }
+    if found.length == 0 { .None } else { .Some(found) }
+}
+
+@derive(Copy)
+priv struct EhScalar {
+    pub bits: u64
+    pub negative: bool
+}
+
+// Encoded values use the low nibble for representation. Signed values are
+// sign-extended before applying their virtual base, with checked arithmetic.
+priv fn eh_scalar(data: [u8], mut cursor: u64, end: u64, format: u8) -> Option<EhScalar> {
+    if format == 1 {
+        return match read_uleb64(data, mut cursor, end) { .Some(value) => .Some(EhScalar { bits: value, negative: false }), .None => .None }
+    }
+    if format == 9 {
+        return match read_sleb(data, mut cursor, end, 64) { .Some(value) => .Some(EhScalar { bits: value.to_u64(), negative: value < 0 }), .None => .None }
+    }
+    let width: u64 = match format { 0 => 8, 2 => 2, 3 => 4, 4 => 8, 8 => 8, 10 => 2, 11 => 4, 12 => 8, _ => 0 }
+    if width == 0 || cursor > end || width > end - cursor { return .None }
+    let bits = number(data, cursor, width, true)
+    cursor += width
+    let negative = format & 8 != 0 && bits & (1u64 << (width * 8 - 1)) != 0
+    if negative && width < 8 { bits |= std.u64.MAX << (width * 8) }
+    .Some(EhScalar { bits: bits, negative: negative })
+}
+
+priv fn eh_encoded_scalar(data: [u8], span: EhSpan, mut cursor: u64, end: u64, encoding: u8) -> Option<EhScalar> {
+    if encoding == 255 { return .None }
+    if encoding & 112 == 80 {
+        if encoding & 15 != 0 || cursor < span.offset || cursor > end { return .None }
+        let delta = cursor - span.offset
+        if delta > std.u64.MAX - span.va { return .None }
+        let va = span.va + delta
+        let padding = (8 - va % 8) % 8
+        if padding > end - cursor { return .None }
+        cursor += padding
+    }
+    eh_scalar(data, mut cursor, end, encoding & 15)
+}
+
+priv fn eh_pointer(data: [u8], span: EhSpan, mut cursor: u64, end: u64, encoding: u8, data_relative: bool) -> Option<u64> {
+    if encoding == 255 || encoding & 128 != 0 || cursor < span.offset || cursor > end { return .None }
+    let application = encoding & 112
+    if application != 0 && application != 16 && application != 80 && !(data_relative && application == 48) { return .None }
+    let delta = cursor - span.offset
+    if delta > std.u64.MAX - span.va { return .None }
+    let base = if application == 16 { span.va + delta } else { span.va }
+    let value = match eh_encoded_scalar(data, span, mut cursor, end, encoding) { .Some(value) => value, .None => return .None }
+    if application == 0 || application == 80 { return .Some(value.bits) }
+    if value.negative {
+        let magnitude = std.u64.MAX - value.bits + 1
+        if magnitude > base { return .None }
+        return .Some(base - magnitude)
+    }
+    if value.bits > std.u64.MAX - base { .None } else { .Some(base + value.bits) }
+}
+
+@derive(Copy)
+priv struct EhRecord {
+    pub offset: u64
+    pub id_offset: u64
+    pub id: u64
+    pub end: u64
+    pub terminator: bool
+}
+
+priv fn eh_record(data: [u8], at: u64, end: u64) -> Option<EhRecord> {
+    if at > end || end - at < 4 { return .None }
+    let length = number(data, at, 4, true)
+    let id_offset = at + 4
+    if length == 0 { return .Some(EhRecord { offset: at, id_offset: id_offset, id: 0, end: id_offset, terminator: true }) }
+    if length == 4294967295 {
+        if end - id_offset < 8 { return .None }
+        length = number(data, id_offset, 8, true)
+        id_offset += 8
+    } else if length >= 4294967280 { return .None }
+    // .eh_frame uses a four-byte CIE ID/back-reference even for extended lengths.
+    if length < 4 || length > end - id_offset { return .None }
+    .Some(EhRecord { offset: at, id_offset: id_offset, id: number(data, id_offset, 4, true), end: id_offset + length, terminator: false })
+}
+
+@derive(Copy)
+priv struct EhCie {
+    pub record: EhRecord
+    pub encoding: u8
+    pub augmented: bool
+}
+
+priv fn eh_cie(data: [u8], span: EhSpan, record: EhRecord) -> Option<EhCie> {
+    let cursor = record.id_offset + 4
+    if cursor >= record.end { return .None }
+    let version = data[cursor]
+    cursor += 1
+    if version != 1 && version != 3 && version != 4 { return .None }
+    let augmentation = cursor
+    let aug_end = std.bytes.find_byte(data, cursor, cursor + std.num.min(record.end - cursor, 65u64), 0)
+    if aug_end >= record.end || aug_end - augmentation > 64 || data[aug_end] != 0 { return .None }
+    cursor = aug_end + 1
+    if version == 4 {
+        if record.end - cursor < 2 || data[cursor] != 8 || data[cursor + 1] != 0 { return .None }
+        cursor += 2
+    }
+    let legacy = aug_end - augmentation == 2 && std.bytes.eq(data[augmentation..aug_end], b"eh")
+    let augmented = aug_end > augmentation && data[augmentation] == 122
+    if !legacy && !augmented && aug_end != augmentation { return .None }
+    if legacy {
+        if record.end - cursor < 8 { return .None }
+        cursor += 8
+    }
+    match read_uleb64(data, mut cursor, record.end) { .Some(value) => { if value == 0 { return .None } }, .None => return .None }
+    match read_sleb(data, mut cursor, record.end, 64) { .Some(_) => {}, .None => return .None }
+    if version == 1 {
+        if cursor >= record.end { return .None }
+        cursor += 1
+    } else {
+        match read_uleb64(data, mut cursor, record.end) { .Some(_) => {}, .None => return .None }
+    }
+    let encoding: u8 = 0
+    if augmented {
+        let length = match read_uleb64(data, mut cursor, record.end) { .Some(value) => value, .None => return .None }
+        if length > record.end - cursor { return .None }
+        let end = cursor + length
+        let seen: u8 = 0
+        for i in augmentation + 1..aug_end {
+            match data[i] {
+                82 => { if cursor >= end || seen & 1 != 0 { return .None }; seen |= 1; encoding = data[cursor]; cursor += 1 }
+                76 => { if cursor >= end || seen & 2 != 0 { return .None }; seen |= 2; cursor += 1 }
+                80 => {
+                    if cursor >= end || seen & 4 != 0 { return .None }
+                    seen |= 4
+                    let personality = data[cursor]
+                    cursor += 1
+                    // Personality pointers may be indirect; only consume the
+                    // encoded field. No personality or LSDA data is followed.
+                    match eh_encoded_scalar(data, span, mut cursor, end, personality) { .Some(_) => {}, .None => return .None }
+                }
+                83 | 66 | 71 | 78 => {}
+                _ => return .None
+            }
+        }
+        if cursor != end { return .None }
+    }
+    .Some(EhCie { record: record, encoding: encoding, augmented: augmented })
+}
+
+priv fn eh_find_cie(cies: [EhCie], offset: u64) -> Option<EhCie> {
+    let low: u64 = 0
+    let high = cies.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if cies[mid].record.offset < offset { low = mid + 1 } else { high = mid }
+    }
+    if low < cies.len() && cies[low].record.offset == offset { .Some(cies[low]) } else { .None }
+}
+
+@derive(Copy)
+priv struct EhFde {
+    pub begin: u64
+    pub record: EhRecord
+    pub cie: EhRecord
+    pub target_offset: u64
+    pub target_length: u64
+}
+
+priv fn eh_fde(data: [u8], loads: [ImageRange], span: EhSpan, record: EhRecord, cies: [EhCie]) -> Option<EhFde> {
+    if record.id > record.id_offset - span.offset { return .None }
+    let cie = match eh_find_cie(cies, record.id_offset - record.id) { .Some(value) => value, .None => return .None }
+    let cursor = record.id_offset + 4
+    let begin = match eh_pointer(data, span, mut cursor, record.end, cie.encoding, false) { .Some(value) => value, .None => return .None }
+    let range = match eh_scalar(data, mut cursor, record.end, cie.encoding & 15) { .Some(value) => value, .None => return .None }
+    if range.negative || range.bits == 0 { return .None }
+    if cie.augmented {
+        let length = match read_uleb64(data, mut cursor, record.end) { .Some(value) => value, .None => return .None }
+        if length > record.end - cursor { return .None }
+        cursor += length
+    }
+    let target = match eh_mapped_span(data, loads, begin, range.bits) { .Some(value) => value, .None => return .None }
+    if !target.executable { return .None }
+    .Some(EhFde { begin: begin, record: record, cie: cie.record, target_offset: target.offset, target_length: range.bits })
+}
+
+priv struct EhScanResult {
+    pub entries: Vec<EhFde>
+    pub terminated: bool
+}
+
+priv fn eh_scan_frame(data: [u8], loads: [ImageRange], span: EhSpan, last_record: u64, mut warnings: Vec<str>) -> EhScanResult {
+    let result = EhScanResult { entries: [], terminated: false }
+    let cies: Vec<EhCie> = []
+    let cursor = span.offset
+    let end = span.offset + std.num.min(span.length, EH_MAX_BYTES)
+    let records: u64 = 0
+    while cursor < end && cursor <= last_record && records < EH_MAX_RECORDS && result.entries.len() < EH_MAX_FDES {
+        let record = match eh_record(data, cursor, end) { .Some(value) => value, .None => {
+            image_warning(mut warnings, "An ELF .eh_frame record is truncated or malformed."); break
+        } }
+        cursor = record.end
+        if record.terminator { result.terminated = true; break }
+        records += 1
+        if record.id == 0 {
+            match eh_cie(data, span, record) { .Some(cie) => { cies.push(cie) }, .None => { image_warning(mut warnings, "An ELF unwind CIE is malformed or uses unsupported encodings.") } }
+        } else {
+            match eh_fde(data, loads, span, record, cies.view_of()) {
+                .Some(fde) => { result.entries.push(fde) },
+                .None => { image_warning(mut warnings, "An ELF unwind FDE has invalid bounds, backing or CIE encoding.") }
+            }
+        }
+    }
+    if records >= EH_MAX_RECORDS || result.entries.len() >= EH_MAX_FDES || (span.length > EH_MAX_BYTES && cursor >= end) {
+        image_warning(mut warnings, "ELF unwind scanning reached its 32,768-record, 16,384-FDE or 16 MiB limit.")
+    }
+    result
+}
+
+@derive(Copy)
+priv struct EhTableEntry {
+    pub begin: u64
+    pub offset: u64
+}
+
+priv struct EhHeader {
+    pub frame: EhSpan
+    pub table: Vec<EhTableEntry>
+    pub has_table: bool
+    pub last_record: u64
+}
+
+// PT_GNU_EH_FRAME provides the header when section headers are absent. Validate
+// its search table against actual sequentially parsed FDE record boundaries.
+priv fn eh_frame_header(data: [u8], loads: [ImageRange], programs: ElfProgramTable, mut warnings: Vec<str>) -> Option<EhHeader> {
+    let header = EhSpan { va: 0, offset: 0, length: 0, executable: false }
+    for i in 0..programs.count {
+        let at = programs.offset + i * programs.stride
+        if number(data, at, 4, true) != 0x6474e550 { continue }
+        let offset = number(data, at + 8, 8, true)
+        let va = number(data, at + 16, 8, true)
+        let length = number(data, at + 32, 8, true)
+        if length < 4 || !contains_range(data, offset, length) { image_warning(mut warnings, "An ELF PT_GNU_EH_FRAME segment is truncated."); continue }
+        let mapped = match eh_mapped_span(data, loads, va, length) { .Some(value) => value, .None => {
+            image_warning(mut warnings, "An ELF PT_GNU_EH_FRAME segment has no unambiguous backing."); continue
+        } }
+        if mapped.offset != offset { image_warning(mut warnings, "An ELF PT_GNU_EH_FRAME segment disagrees with PT_LOAD backing."); continue }
+        if header.length != 0 { image_warning(mut warnings, "Multiple ELF unwind header segments are ambiguous."); return .None }
+        header = EhSpan { va: va, offset: offset, length: length, executable: false }
+    }
+    if header.length == 0 { return .None }
+    let cursor = header.offset
+    let end = cursor + std.num.min(header.length, EH_MAX_BYTES)
+    if data[cursor] != 1 { image_warning(mut warnings, "Unsupported ELF .eh_frame_hdr version."); return .None }
+    let pointer_encoding = data[cursor + 1]
+    let count_encoding = data[cursor + 2]
+    let table_encoding = data[cursor + 3]
+    cursor += 4
+    let va = match eh_pointer(data, header, mut cursor, end, pointer_encoding, true) { .Some(value) => value, .None => {
+        image_warning(mut warnings, "Unsupported or invalid ELF .eh_frame_hdr frame pointer."); return .None
+    } }
+    let frame = match eh_mapped_span(data, loads, va, 4) { .Some(value) => value, .None => {
+        image_warning(mut warnings, "The ELF .eh_frame_hdr frame pointer has no unambiguous backing."); return .None
+    } }
+    let result = EhHeader { frame: frame, table: [], has_table: count_encoding != 255 && table_encoding != 255, last_record: frame.offset }
+    if !result.has_table { result.last_record = std.u64.MAX; return .Some(result) }
+    // The FDE count is a scalar rather than an address.
+    if count_encoding & 240 != 0 { image_warning(mut warnings, "Unsupported ELF .eh_frame_hdr FDE count encoding."); return .None }
+    let count = match eh_scalar(data, mut cursor, end, count_encoding) { .Some(value) => value, .None => {
+        image_warning(mut warnings, "Truncated ELF .eh_frame_hdr FDE count."); return .None
+    } }
+    if count.negative { image_warning(mut warnings, "Invalid negative ELF .eh_frame_hdr FDE count."); return .None }
+    if count.bits > EH_MAX_FDES { image_warning(mut warnings, "Only the first 16,384 ELF unwind search table entries are scanned.") }
+    let previous: u64 = 0
+    for i in 0..std.num.min(count.bits, EH_MAX_FDES) {
+        let begin = match eh_pointer(data, header, mut cursor, end, table_encoding, true) { .Some(value) => value, .None => {
+            image_warning(mut warnings, "An ELF .eh_frame_hdr search table is truncated or uses unsupported encodings."); break
+        } }
+        let pointer = match eh_pointer(data, header, mut cursor, end, table_encoding, true) { .Some(value) => value, .None => {
+            image_warning(mut warnings, "An ELF .eh_frame_hdr search table is truncated or uses unsupported encodings."); break
+        } }
+        if i != 0 && begin < previous { image_warning(mut warnings, "An ELF .eh_frame_hdr search table is not ordered by code address."); return .None }
+        previous = begin
+        if pointer < frame.va || pointer - frame.va >= std.num.min(frame.length, EH_MAX_BYTES) {
+            image_warning(mut warnings, "An ELF unwind search table entry points beyond the bounded frame data."); continue
+        }
+        let offset = frame.offset + (pointer - frame.va)
+        result.table.push(EhTableEntry { begin: begin, offset: offset })
+        result.last_record = std.num.max(result.last_record, offset)
+    }
+    .Some(result)
+}
+
+priv fn eh_find_fde(entries: [EhFde], offset: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = entries.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if entries[mid].record.offset < offset { low = mid + 1 } else { high = mid }
+    }
+    if low < entries.len() && entries[low].record.offset == offset { .Some(low) } else { .None }
+}
+
+priv fn eh_collect(mut report: ElfUnwindReport, span: EhSpan, fde: EhFde) {
+    report.entries.push(ElfUnwindFunction {
+        begin_va: hex_value(fde.begin, 16), record_va: hex_value(span.va + (fde.record.offset - span.offset), 16),
+        record_offset: fde.record.offset, record_length: fde.record.end - fde.record.offset,
+        cie_offset: fde.cie.offset, cie_length: fde.cie.end - fde.cie.offset,
+        target_offset: fde.target_offset, target_length: fde.target_length
+    })
+}
+
+priv fn elf_unwind_functions(data: [u8]) -> ElfUnwindReport {
+    let report = ElfUnwindReport { source: "", entries: [], warnings: [] }
+    if data.len() > MAX_FILE_BYTES || data.len() < 64 || !std.bytes.eq(data[..4], b"\x7fELF") || data[4] != 2 || data[5] != 1 ||
+        (number(data, 16, 2, true) != 2 && number(data, 16, 2, true) != 3) { return report }
+    let programs = match elf_program_table(data, 8, true, mut report.warnings) { .Some(value) => value, .None => return report }
+    let loads = elf_load_table(data, 8, true, programs, mut report.warnings)
+    if loads.len() == 0 { return report }
+    match eh_frame_section(data, loads.view_of(), mut report.warnings) {
+        .Some(span) => {
+            report.source = ".eh_frame"
+            let scan = eh_scan_frame(data, loads.view_of(), span, std.u64.MAX, mut report.warnings)
+            for i in 0..scan.entries.len() { eh_collect(mut report, span, scan.entries[i]) }
+            return report
+        }
+        .None => {}
+    }
+    let header = match eh_frame_header(data, loads.view_of(), programs, mut report.warnings) { .Some(value) => value, .None => return report }
+    report.source = "PT_GNU_EH_FRAME"
+    if header.has_table && header.table.len() == 0 { return report }
+    let scan = eh_scan_frame(data, loads.view_of(), header.frame, header.last_record, mut report.warnings)
+    if !header.has_table {
+        // Without section bounds or a search table, require an actual terminator.
+        if !scan.terminated { image_warning(mut report.warnings, "Sectionless ELF frame data has no verified terminator or search table."); return report }
+        for i in 0..scan.entries.len() { eh_collect(mut report, header.frame, scan.entries[i]) }
+        return report
+    }
+    let selected: Vec<bool> = []
+    for _i in 0..scan.entries.len() { selected.push(false) }
+    for i in 0..header.table.len() {
+        let entry = header.table[i]
+        match eh_find_fde(scan.entries.view_of(), entry.offset) {
+            .Some(index) => {
+                if scan.entries[index].begin == entry.begin { selected[index] = true }
+                else { image_warning(mut report.warnings, "An ELF unwind search table address disagrees with its FDE.") }
+            }
+            .None => { image_warning(mut report.warnings, "An ELF unwind search table entry has no verified FDE record.") }
+        }
+    }
+    for i in 0..scan.entries.len() {
+        if selected[i] { eh_collect(mut report, header.frame, scan.entries[i]) }
+    }
+    report
+}
+
+@export("bl_elf_unwind_functions") pub fn export_elf_unwind_functions(data: [u8], mut out: [u8]) -> u32 {
+    let encoded = std.json.encode(elf_unwind_functions(data))
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

@@ -7,18 +7,6 @@ priv fn wasm_link_u32(data: [u8], mut cursor: u64, end: u64) -> Option<u64> {
     }
 }
 
-priv fn wasm_link_u64(data: [u8], mut cursor: u64, end: u64) -> Option<u64> {
-    let value: u64 = 0
-    for i in 0..10u64 {
-        if cursor >= end { return .None }
-        let byte = data[cursor].to_u64()
-        cursor += 1
-        if i == 9 && byte > 1 { return .None }
-        value |= (byte & 127) << (i * 7)
-        if byte < 128 { return .Some(value) }
-    }
-    .None
-}
 
 priv fn wasm_link_name(data: [u8], mut cursor: u64, end: u64) -> Option<str> {
     let length = match wasm_link_u32(data, mut cursor, end) { .Some(value) => value, .None => return .None }
@@ -61,12 +49,12 @@ priv fn wasm_link_limits(data: [u8], mut cursor: u64, end: u64, memory: bool) ->
     cursor += 1
     if flags > 7 || (!memory && flags & 2 != 0) { return .None }
     let wide = flags & 4 != 0
-    let minimum = match wasm_link_u64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+    let minimum = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
     if !wide && minimum > 4294967295 { return .None }
     let description = "Min ${minimum}"
     if memory { description.push(" pages") }
     if flags & 1 != 0 {
-        let maximum = match wasm_link_u64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+        let maximum = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
         if !wide && maximum > 4294967295 { return .None }
         description.push(" · Max ${maximum}")
         if memory { description.push(" pages") }
@@ -150,7 +138,7 @@ priv fn wasm_imports(mut scan: SymbolScan, data: [u8], span: FileSpan, mut impor
         if kind == 0 { imported_functions += 1 }
         if scan.category != 2 && collect_symbol(mut scan, SymbolEntry {
             name: name, module: module, category: 1, detail: detail, value: "Index ${index}",
-            record_offset: start, record_length: cursor - start, target_offset: 0, target_length: 0,
+            record_offset: start, record_length: cursor - start, target_offset: 0, target_length: 0, declared_size: 0,
             function_index: if kind == 0 && complete { index.to_u32() } else { NOT_FOUND }
         }) { return true }
     }
@@ -235,7 +223,7 @@ priv fn wasm_exports(mut scan: SymbolScan, data: [u8], span: FileSpan, imported_
         if collect_symbol(mut scan, SymbolEntry {
             name: name, module: "", category: 2, detail: detail, value: "Index ${index}",
             record_offset: start, record_length: cursor - start,
-            target_offset: target.offset, target_length: target.length,
+            target_offset: target.offset, target_length: target.length, declared_size: 0,
             function_index: if kind == 0 && imports_complete && (index < imported_functions || target.offset != 0) && index < SYMBOL_SCAN_LIMIT { index.to_u32() } else { NOT_FOUND }
         }) { return }
     }

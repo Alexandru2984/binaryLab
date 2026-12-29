@@ -18,6 +18,7 @@
       <button id="open" class="button primary">Open file <kbd>Ctrl O</kbd></button>
       <button id="compare" class="button" disabled>Compare</button>
       <button id="export" class="button" disabled>Export</button>
+      <button id="workspaces" class="button" aria-haspopup="dialog">Workspaces</button>
     </div>
     <div class="top-right"><span class="local"><i></i> Local processing</span><button id="theme" class="icon-button" aria-label="Toggle color theme" title="Toggle color theme">◐</button></div>
     <input id="file" type="file" hidden>
@@ -43,7 +44,7 @@
       <div class="toolbar">
         <form id="jump-form" class="tool-group"><label for="jump">Offset</label><input id="jump" spellcheck="false" placeholder="0x00000000" aria-label="Jump to offset"><button type="submit" class="button compact">Go</button></form>
         <form id="search-form" class="tool-group search"><label for="search">Find</label><select id="search-mode" aria-label="Search type"><option value="hex">Hex</option><option value="text">Text</option></select><input id="search" spellcheck="false" placeholder="DE AD ?? B?"><button id="find-prev" type="button" class="icon-button" aria-label="Find previous" title="Find previous">↑</button><button id="find-next" type="submit" class="icon-button" aria-label="Find next" title="Find next">↓</button><button type="button" id="find-all" class="button compact" aria-label="Find all matches" title="Find all matches" disabled>All</button></form>
-        <div class="tool-group"><button id="undo" class="button compact" disabled title="Undo">↶ Undo</button><button id="redo" class="button compact" disabled title="Redo">↷ Redo</button><button id="copy" class="button compact" disabled>Copy hex</button></div>
+        <div class="tool-group"><button id="undo" class="button compact" disabled title="Undo">↶ Undo</button><button id="redo" class="button compact" disabled title="Redo">↷ Redo</button><button id="copy" class="button compact" disabled>Copy hex</button><button id="bookmark-selection" class="button compact" disabled>Bookmark</button></div>
       </div>
       <div class="work-area">
         <section class="hex-panel" aria-label="Hex editor">
@@ -59,14 +60,14 @@
           </form>
         </section>
         <aside class="inspector" aria-label="Inspector">
-          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button><button class="tab" data-tab="analysis" aria-selected="false">Analysis</button><button class="tab" data-tab="search" aria-selected="false">Search</button></nav>
+          <nav class="tabs" aria-label="Inspector panels"><button class="tab active" data-tab="value" aria-selected="true">Values</button><button class="tab" data-tab="structure" aria-selected="false">Structure</button><button class="tab" data-tab="diff" aria-selected="false">Compare</button><button class="tab" data-tab="analysis" aria-selected="false">Analysis</button><button class="tab" data-tab="search" aria-selected="false">Search</button><button class="tab" data-tab="journal" aria-selected="false">Journal</button></nav>
           <section id="tab-value" class="tab-content">
             <div class="section-title"><h2>Data inspector</h2><select id="endian" aria-label="Byte order"><option value="little">Little endian</option><option value="big">Big endian</option></select></div>
             <p id="value-location" class="small-note"></p><dl id="values" class="value-list"></dl>
           </section>
           <section id="tab-structure" class="tab-content" hidden>
             <div class="section-title"><h2>File structure</h2><select id="structure-side" aria-label="Inspect file"><option value="primary">File A</option><option value="comparison" disabled>File B</option></select></div>
-            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button><button type="button" data-structure-view="dynamic" aria-pressed="false">Dynamic</button><button type="button" data-structure-view="resources" aria-pressed="false">Resources</button></div>
+            <div class="analysis-switch structure-switch" aria-label="Structure view"><button type="button" class="active" data-structure-view="headers" aria-pressed="true">Headers</button><button type="button" data-structure-view="symbols" aria-pressed="false">Symbols</button><button type="button" data-structure-view="code" aria-pressed="false">WASM code</button><button type="button" data-structure-view="native" aria-pressed="false">Native code</button><button type="button" data-structure-view="addresses" aria-pressed="false">Addresses</button><button type="button" data-structure-view="relocations" aria-pressed="false">Relocations</button><button type="button" data-structure-view="dynamic" aria-pressed="false">Dynamic</button><button type="button" data-structure-view="resources" aria-pressed="false">Resources</button><button type="button" data-structure-view="debug" aria-pressed="false">Debug info</button></div>
             <div id="structure-report"></div>
             <div id="structure-symbols" hidden>
               <form id="symbols-form" class="strings-form">
@@ -94,6 +95,46 @@
               <div id="wasm-code-warnings"></div>
               <div id="wasm-code-results"></div>
               <div class="strings-pages"><button id="wasm-previous" class="button compact" disabled>‹ Previous</button><span id="wasm-page"></span><button id="wasm-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-native" hidden>
+              <div id="native-architecture-control" class="native-analysis-tools" hidden><label for="native-architecture">Raw instruction architecture</label><select id="native-architecture" disabled><option value="x86-64">x86-64</option><option value="arm64">ARM64</option></select></div>
+              <div id="native-local-controls">
+                <form id="native-form" class="strings-form">
+                  <label id="native-address-label" for="native-address">Virtual address</label><input id="native-address" maxlength="20" placeholder="0x… or decimal" spellcheck="false" disabled>
+                  <button id="native-decode" class="button compact primary" type="submit" disabled>Decode x86-64</button>
+                </form>
+                <div class="native-analysis-tools">
+                  <label for="native-mode">Analysis</label><select id="native-mode" disabled><option value="linear">Linear sweep</option><option value="reachable">Reachable paths</option><option value="function" disabled>Declared function body</option></select>
+                  <select id="native-export-format" aria-label="Native export format" disabled><option value="asm">Assembly</option><option value="json">JSON</option><option value="dot">Graphviz DOT</option></select><button id="native-export" class="button compact" type="button" disabled>Export analysis</button>
+                </div>
+                <div class="address-actions"><button id="native-entry" class="button compact" type="button" disabled>Entry point</button><button id="native-selection" class="button compact" type="button" disabled>Use selected byte</button><button id="native-incoming" class="button compact" title="Find references to the decoded start address" type="button" disabled>Find incoming references</button><button id="native-bookmark" class="button compact" type="button" disabled>Bookmark function</button></div>
+                <details id="native-ranges" class="address-ranges" hidden><summary id="native-range-summary"></summary><div id="native-range-list"></div></details>
+                <p id="native-status" class="small-note" role="status" aria-live="polite"></p>
+                <div id="native-warnings"></div>
+              </div>
+              <div class="native-navigation">
+                <div class="analysis-switch structure-switch" aria-label="Native code view"><button type="button" data-native-view="instructions" class="active" aria-pressed="true" disabled>Instructions</button><button type="button" data-native-view="references" aria-pressed="false" disabled>References</button><button type="button" data-native-view="flow" aria-pressed="false" disabled>Control flow</button><button type="button" data-native-view="index" aria-pressed="false" disabled>Index</button></div>
+                <div class="native-pages"><button id="native-previous" class="button compact" type="button" disabled>‹ Back</button><button id="native-next" class="button compact" type="button" disabled>Next window ›</button></div>
+              </div>
+              <div id="native-results"></div>
+              <div id="native-index-panel" hidden>
+                <div class="address-actions"><button id="native-index-build" class="button compact primary" type="button" disabled>Build index</button><button id="native-index-pause" class="button compact" type="button" disabled>Pause</button></div>
+                <progress id="native-index-progress" class="native-index-progress" value="0" max="1" aria-label="Executable index coverage"></progress>
+                <p id="native-index-status" class="small-note" role="status" aria-live="polite"></p>
+                <p id="native-index-coverage" class="small-note"></p>
+                <details id="native-index-warnings" hidden><summary>Index warnings</summary><div id="native-index-warning-list"></div></details>
+                <p class="small-note">Linear sweep of unambiguous executable bytes. Embedded data may resemble instructions; function candidates and references are static findings.</p>
+                <div class="analysis-switch structure-switch" aria-label="Executable index view"><button type="button" data-index-view="references" aria-pressed="true" class="active" disabled>File references</button><button type="button" data-index-view="functions" aria-pressed="false" disabled>Functions</button><button type="button" data-index-view="graph" aria-pressed="false" disabled>Call graph</button></div>
+                <form id="native-index-form" class="strings-form">
+                  <label id="native-index-query-label" for="native-index-query">Target address or symbol</label><input id="native-index-query" maxlength="512" placeholder="0x… or symbol name" spellcheck="false" disabled>
+                  <label id="native-index-kind-label" for="native-index-kind">Reference type</label><select id="native-index-kind" disabled><option value="all">All references</option><option value="call">Direct calls</option><option value="branch">Branches</option><option value="memory">Memory</option><option value="address">Address formation</option><option value="page">Page addresses</option><option value="indirect_call">Indirect call slots</option><option value="indirect_jump">Indirect jump slots</option><option value="unresolved_call">Unresolved indirect calls</option></select>
+                  <button id="native-index-search" class="button compact" type="submit" disabled>Search index</button>
+                </form>
+                <div id="native-call-graph-tools" class="native-diff-toolbar" hidden><label for="native-call-direction">Direction</label><select id="native-call-direction"><option value="both">Both</option><option value="incoming">Callers</option><option value="outgoing">Callees</option></select><label for="native-call-depth">Depth</label><select id="native-call-depth"><option value="1">1</option><option value="2">2</option><option value="3">3</option></select><select id="native-call-export-format" aria-label="Call graph export format"><option value="json">JSON</option><option value="dot">Graphviz DOT</option></select><button id="native-call-export" class="button compact" type="button" disabled>Export graph</button></div>
+                <div class="native-index-paging"><button id="native-index-prev" class="button compact" type="button" disabled>‹ Previous</button><button id="native-index-next" class="button compact" type="button" disabled>Next ›</button></div>
+                <p id="native-index-query-status" class="small-note" role="status" aria-live="polite"></p>
+                <div id="native-index-results"></div>
+              </div>
             </div>
             <div id="structure-addresses" hidden>
               <div id="address-image"></div>
@@ -133,6 +174,10 @@
               <div id="dynamic-warnings"></div>
               <div id="dynamic-results"></div>
               <div class="strings-pages"><button id="dynamic-previous" class="button compact" disabled>‹ Previous</button><span id="dynamic-page"></span><button id="dynamic-next" class="button compact" disabled>Next ›</button></div>
+            </div>
+            <div id="structure-debug" hidden>
+              <form id="debug-form" class="strings-form"><label for="debug-kind">DWARF records</label><select id="debug-kind"><option value="functions">Functions</option><option value="lines">Source lines</option><option value="types">Types</option></select><label for="debug-query">Name, file or address</label><input id="debug-query" maxlength="512" spellcheck="false"><button id="debug-search" class="button compact primary" type="submit">Search debug info</button></form>
+              <p id="debug-status" class="small-note" role="status" aria-live="polite"></p><div id="debug-warnings" class="small-note"></div><div id="debug-results"></div><div class="strings-pages"><button id="debug-prev" class="button compact" disabled>‹ Previous</button><span id="debug-page"></span><button id="debug-next" class="button compact" disabled>Next ›</button></div>
             </div>
             <div id="structure-resources" hidden>
               <div id="resource-catalog">
@@ -191,9 +236,26 @@
               <button type="button" id="replace-all" class="button primary compact search-wide" disabled>Apply batch to A</button>
             </div>
           </section>
+          <section id="tab-journal" class="tab-content" hidden>
+            <div class="section-title"><h2>Analysis journal</h2></div>
+            <div class="analysis-switch structure-switch" aria-label="Journal view"><button type="button" class="active" data-journal-view="notes" aria-pressed="true">Bookmarks</button><button type="button" data-journal-view="patches" aria-pressed="false">Patches</button></div>
+            <div id="journal-notes">
+              <div class="address-actions"><button id="note-new" class="button compact" type="button">New bookmark</button><button id="note-place" class="button compact" type="button">Use selection</button></div>
+              <p id="note-location" class="small-note">Select bytes to place a bookmark.</p>
+              <form id="note-form" class="journal-form"><label for="note-title">Title</label><input id="note-title" maxlength="128" required><label for="note-tag">Tag</label><input id="note-tag" maxlength="64"><label for="note-text">Annotation</label><textarea id="note-text" maxlength="2048" rows="4"></textarea><div class="address-actions"><button id="note-save" class="button primary compact" disabled>Save bookmark</button><button id="note-cancel" type="button" class="button compact" hidden>Cancel</button></div></form>
+              <p class="small-note">Bookmarks use fixed file offsets. Save the workspace to keep them.</p>
+              <div class="native-diff-toolbar"><label for="note-side">File</label><select id="note-side"><option value="all">Both files</option><option value="primary">File A</option><option value="comparison">File B</option></select><label for="note-query">Filter</label><input id="note-query" maxlength="128"></div>
+              <p id="note-count" class="small-note"></p><div id="note-list"></div>
+            </div>
+            <div id="journal-patches" hidden>
+              <p class="small-note">Preview and export retained undo/redo edits. Portable edits use original offsets and verify expected bytes before application to file A.</p>
+              <div class="address-actions"><button id="patch-journal-import" type="button" class="button compact">Import edit</button><input id="patch-journal-file" type="file" accept=".blpatch" hidden><button id="patch-journal-apply" type="button" class="button primary compact" disabled>Apply staged edit</button></div>
+              <div id="patch-journal-preview" class="native-block"></div><div id="patch-journal-list"></div>
+            </div>
+          </section>
           <section id="tab-diff" class="tab-content" hidden>
-            <div class="section-title"><h2>Byte comparison</h2></div>
-            <div class="analysis-switch compare-switch" aria-label="Comparison view"><button type="button" class="active" data-compare-view="offset" aria-pressed="true">By offset</button><button type="button" data-compare-view="aligned" aria-pressed="false">Aligned changes</button></div>
+            <div class="section-title"><h2>Binary comparison</h2></div>
+            <div class="analysis-switch compare-switch" aria-label="Comparison view"><button type="button" class="active" data-compare-view="offset" aria-pressed="true">By offset</button><button type="button" data-compare-view="aligned" aria-pressed="false">Aligned changes</button><button type="button" data-compare-view="code" aria-pressed="false">Code diff</button></div>
             <div id="offset-comparison">
               <div id="diff-report"></div>
               <div class="diff-actions"><button id="prev-diff" class="button compact" disabled>↑ Previous</button><button id="next-diff" class="button compact" disabled>↓ Next</button></div>
@@ -215,6 +277,80 @@
               <div id="alignment-pages" class="strings-pages" hidden><button type="button" id="alignment-previous" class="button compact" disabled>‹ Previous</button><span id="alignment-page"></span><button type="button" id="alignment-next" class="button compact" disabled>Next ›</button></div>
               <p class="small-note">Ranges use each file's own offsets. Nearby or ambiguous differences may be grouped.</p>
             </div>
+            <div id="native-comparison" hidden>
+              <p id="native-diff-status" class="small-note" role="status" aria-live="polite"></p>
+              <div id="native-diff-architectures" class="native-diff-toolbar" hidden><label id="native-diff-arch-a-label" for="native-diff-arch-a">File A raw architecture</label><select id="native-diff-arch-a" disabled><option value="x86-64">x86-64</option><option value="arm64">ARM64</option></select><label id="native-diff-arch-b-label" for="native-diff-arch-b">File B raw architecture</label><select id="native-diff-arch-b" disabled><option value="x86-64">x86-64</option><option value="arm64">ARM64</option></select></div>
+              <form id="native-diff-form" class="native-diff-form">
+                <label for="native-diff-a">File A address</label><input id="native-diff-a" maxlength="20" placeholder="0x… or decimal" spellcheck="false" disabled><button id="native-diff-selected-a" class="button compact" type="button" disabled>Use selection</button>
+                <label for="native-diff-b">File B address</label><input id="native-diff-b" maxlength="20" placeholder="0x… or decimal" spellcheck="false" disabled><button id="native-diff-selected-b" class="button compact" type="button" disabled>Use selection</button>
+                <label for="native-diff-mode">Analysis</label><select id="native-diff-mode" disabled><option value="auto">Declared body / reachable</option><option value="reachable">Reachable paths</option><option value="linear">Linear sweep</option></select><button id="native-diff-entry" type="button" class="button compact" disabled>Entry points</button>
+                <button id="native-diff-compare" type="submit" class="button primary compact" disabled>Compare code</button>
+              </form>
+              <details id="native-pairs" class="address-ranges" hidden>
+                <summary>Pair functions by symbol name</summary>
+                <form id="native-pairs-form" class="strings-form">
+                  <label for="native-pairs-query">Name contains</label><input id="native-pairs-query" maxlength="512" placeholder="Symbol name" spellcheck="false">
+                  <label for="native-pairs-filter">Show</label><select id="native-pairs-filter"><option value="shared">Unique shared names</option><option value="all">All indexed names</option><option value="only-a">Only in A</option><option value="only-b">Only in B</option><option value="ambiguous">Ambiguous names</option></select>
+                  <button id="native-pairs-search" class="button compact" type="submit">Find pairs</button>
+                </form>
+                <p id="native-pairs-status" class="small-note" role="status" aria-live="polite"></p>
+                <details id="native-pairs-warnings" hidden><summary>Catalog warnings</summary><div id="native-pairs-warning-list"></div></details>
+                <div class="native-index-paging"><button id="native-pairs-prev" class="button compact" type="button" disabled>‹ Previous</button><button id="native-pairs-next" class="button compact" type="button" disabled>Next ›</button></div>
+                <div id="native-pairs-results"></div>
+              </details>
+              <details id="native-fingerprints" class="address-ranges" hidden>
+                <summary>Pair functions by body fingerprint</summary>
+                <p class="small-note">Match verified declared bodies by exact bytes or normalize static address fields in reachable code. External target identities are ignored by normalization; duplicate hashes remain ambiguous.</p>
+                <div class="address-actions"><button id="native-fingerprint-build" type="button" class="button primary compact" disabled>Build catalog</button><button id="native-fingerprint-pause" type="button" class="button compact" disabled>Pause</button></div>
+                <progress id="native-fingerprint-progress" class="native-index-progress" value="0" max="1" aria-label="Function fingerprint coverage"></progress>
+                <p id="native-fingerprint-status" class="small-note" role="status" aria-live="polite"></p>
+                <div id="native-fingerprint-coverage"></div>
+                <details id="native-fingerprint-warnings" hidden><summary>Catalog warnings</summary><div id="native-fingerprint-warning-list"></div></details>
+                <form id="native-fingerprint-form" class="strings-form">
+                  <label for="native-fingerprint-method">Fingerprint</label><select id="native-fingerprint-method" disabled><option value="exact">Exact body bytes</option><option value="normalized">Address-normalized body</option></select>
+                  <label for="native-fingerprint-filter">Show groups</label><select id="native-fingerprint-filter" disabled><option value="shared">Unique matches</option><option value="all">All groups</option><option value="ambiguous">Ambiguous matches</option><option value="only-a">Only in A</option><option value="only-b">Only in B</option></select>
+                  <label for="native-fingerprint-query">Search catalog</label><input id="native-fingerprint-query" maxlength="512" placeholder="Name, address or hash" spellcheck="false" disabled>
+                  <button id="native-fingerprint-search" type="submit" class="button compact" disabled>Find fingerprints</button>
+                </form>
+                <div class="address-actions"><button id="native-fingerprint-export" type="button" class="button compact" disabled>Export catalog (JSON)</button></div>
+                <p id="native-fingerprint-query-status" class="small-note" role="status" aria-live="polite"></p>
+                <div class="native-index-paging"><button id="native-fingerprint-prev" class="button compact" type="button" disabled>‹ Previous</button><button id="native-fingerprint-next" class="button compact" type="button" disabled>Next ›</button></div>
+                <div id="native-fingerprint-results"></div>
+              </details>
+              <details id="native-batch-diff" class="address-ranges" hidden>
+                <summary>Batch function diff</summary>
+                <p class="small-note">Match the indexed named functions and verified declared bodies across both files. Similarity matches are heuristic; unmatched entries are scoped to catalog coverage.</p>
+                <div class="address-actions"><button id="native-batch-build" class="button primary compact" type="button" disabled>Build report</button><button id="native-batch-pause" class="button compact" type="button" disabled>Pause</button></div>
+                <progress id="native-batch-progress" class="native-index-progress" value="0" max="1" aria-label="Batch comparison progress"></progress>
+                <p id="native-batch-status" class="small-note" role="status" aria-live="polite"></p>
+                <div id="native-batch-coverage"></div>
+                <details id="native-batch-warnings" hidden><summary>Coverage and matching warnings</summary><div id="native-batch-warning-list"></div></details>
+                <div id="native-batch-report" hidden>
+                  <div id="native-batch-counts" class="native-batch-counts"></div>
+                  <form id="native-batch-form" class="strings-form">
+                    <label for="native-batch-filter">Result</label><select id="native-batch-filter"><option value="all">All results</option><option value="identical">Identical body bytes</option><option value="normalized">Address-normalized match</option><option value="moved">Moved addresses</option><option value="changed">Changed bodies</option><option value="unverified">Unverified body</option><option value="ambiguous">Ambiguous</option><option value="only-a">Unmatched in A</option><option value="only-b">Unmatched in B</option></select>
+                    <label for="native-batch-method">Match method</label><select id="native-batch-method"><option value="all">All methods</option><option value="symbol">Symbol name</option><option value="exact">Exact hash</option><option value="normalized">Normalized hash</option><option value="similarity">Instruction similarity</option></select>
+                    <label for="native-batch-query">Search functions</label><input id="native-batch-query" maxlength="512" placeholder="Name or address" spellcheck="false">
+                    <button id="native-batch-search" class="button compact" type="submit">Find results</button>
+                  </form>
+                  <div class="native-diff-toolbar"><select id="native-batch-export-format" aria-label="Batch report export format"><option value="json">JSON</option><option value="csv">CSV</option></select><button id="native-batch-export" class="button compact" type="button">Export report</button></div>
+                  <p id="native-batch-query-status" class="small-note" role="status" aria-live="polite"></p>
+                  <div class="native-index-paging"><button id="native-batch-prev" class="button compact" type="button" disabled>‹ Previous</button><button id="native-batch-next" class="button compact" type="button" disabled>Next ›</button></div>
+                  <div id="native-batch-results"></div>
+                </div>
+              </details>
+              <div id="native-diff-report" hidden>
+                <div id="native-diff-summary" class="native-diff-summary"></div>
+                <p id="native-diff-counts" class="small-note"></p>
+                <p id="native-diff-limitations" class="small-note">Instruction alignment is heuristic. Address adjustments require a matching encoded target, aligned instruction or unique indexed symbol; they do not prove behavioral equivalence.</p>
+                <details id="native-diff-warnings" hidden><summary>Analysis warnings</summary><div id="native-diff-warning-list"></div></details>
+                <div class="native-diff-toolbar"><select id="native-diff-filter" aria-label="Code diff rows"><option value="changes">Changes only</option><option value="all">All rows</option><option value="address">Address adjustments</option><option value="reference">Reference changes</option><option value="modified">Modified encodings</option><option value="removed">Only in A</option><option value="added">Only in B</option><option value="identical">Same bytes and addresses</option></select><select id="native-diff-export-format" aria-label="Code diff export format"><option value="json">JSON</option><option value="txt">Text</option></select><button id="native-diff-export" class="button compact" type="button">Export diff</button></div>
+                <div class="native-index-paging"><button id="native-diff-prev" class="button compact" type="button" disabled>‹ Previous</button><button id="native-diff-next" class="button compact" type="button" disabled>Next ›</button></div>
+                <p id="native-diff-page" class="small-note" role="status"></p>
+                <div id="native-diff-rows"></div>
+              </div>
+            </div>
+            <div id="bps-comparison-controls">
             <h3 class="subheading">Binary patch (BPS)</h3>
             <div class="patch-direction">
               <label for="bps-direction">Source → target</label>
@@ -227,12 +363,28 @@
               <button type="button" id="export-b" class="button compact" disabled>Export B</button>
             </div>
             <input id="bps-file" type="file" accept=".bps" hidden>
+            </div>
 
           </section>
         </aside>
       </div>
     </section>
   </main>
+  <dialog id="workspace-dialog" class="workspace-dialog" aria-labelledby="workspace-title">
+    <header class="workspace-dialog-header"><h2 id="workspace-title">Workspaces</h2><button id="workspace-close" type="button" class="icon-button" aria-label="Close workspaces">×</button></header>
+    <div class="workspace-dialog-body">
+      <p class="small-note">Save both files, edit history and analysis position in this browser. Download a portable copy for backup or transfer.</p>
+      <p id="workspace-current" class="workspace-current"></p>
+      <form id="workspace-form" class="workspace-form">
+        <label for="workspace-name">Workspace name</label><input id="workspace-name" required maxlength="128" autocomplete="off" placeholder="Name this workspace">
+        <div class="workspace-actions"><button id="workspace-save" class="button primary" type="submit" disabled>Save new</button><button id="workspace-update" class="button" type="button" hidden>Update saved</button><button id="workspace-export" type="button" class="button" disabled>Export workspace</button></div>
+      </form>
+      <div class="workspace-library-header"><h3>Saved workspaces</h3><button id="workspace-import" class="button compact" type="button">Import workspace</button><input id="workspace-file" type="file" accept=".blworkspace" hidden></div>
+      <p id="workspace-usage" class="small-note"></p>
+      <div id="workspace-list" class="workspace-list"></div>
+      <p id="workspace-status" class="small-note" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
   <footer class="statusbar"><span id="status" role="status" aria-live="polite">Ready</span><span>Blood 0.0.23 <span class="status-dot">·</span> WASM</span></footer>
 </body>
 </html>

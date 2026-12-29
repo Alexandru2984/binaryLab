@@ -273,7 +273,7 @@ priv fn pe_address_map(mut scan: AddressScan, data: [u8]) {
     scan.report.format = "PE"
     let parser = SymbolScan {
         page: SymbolPage { format: "PE", entries: [], warnings: [], next: NOT_FOUND },
-        from: 0, seen: 0, category: 0, query: ""
+        from: 0, seen: 0, category: 0, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false
     }
     let parsed = pe_symbol_layout(mut parser, data)
     scan.report.warnings = parser.page.warnings
@@ -329,8 +329,10 @@ pub fn inspect_addresses(data: [u8], mode: u32, value: u64) -> AddressReport {
         elf_address_map(mut scan, data)
     } else if data.len() >= 2 && std.bytes.eq(data[..2], b"MZ") {
         pe_address_map(mut scan, data)
+    } else if mach_magic(data) {
+        mach_address_map(mut scan, data)
     } else {
-        address_warning(mut scan, "Address mapping is available for ELF and PE images.")
+        address_warning(mut scan, "Address mapping is available for ELF, PE and linked Mach-O images.")
     }
     scan.report
 }

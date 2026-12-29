@@ -152,6 +152,37 @@ export class BinaryEngine {
         }
     }
 
+    nativeSymbols(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_native_symbols);
+    }
+
+    nativeSlots(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_native_slots);
+    }
+
+    nativeUnwindFunctions(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_elf_unwind_functions);
+    }
+
+    nativeMachStarts(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_mach_starts);
+    }
+
+    nativeRuntimeFunctions(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_pe_runtime_functions);
+    }
+
+    nativeIndex(buffer, inspect) {
+        const output = this.allocate(8 * 1024 * 1024);
+        try {
+            const size = inspect(buffer.ptr, buffer.length, output.ptr, output.length) >>> 0;
+            if (!size || size > output.length) throw new Error('The native linkage index exceeded its limit.');
+            return JSON.parse(new TextDecoder().decode(this.view(output, 0, size)));
+        } finally {
+            this.free(output);
+        }
+    }
+
     resources(buffer, { from = 0, type = NOT_FOUND, query = '' } = {}) {
         if (!Number.isInteger(from) || from < 0 || from > 131072 || !Number.isInteger(type) ||
             type < 0 || type > NOT_FOUND || typeof query !== 'string') throw new Error('Invalid resource scan settings.');

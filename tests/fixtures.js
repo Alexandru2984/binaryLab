@@ -123,6 +123,50 @@ export function elfSymbolFixture(wide = true, little = true, relocatable = false
     return bytes;
 }
 
+export function nativeSymbolFixture() {
+    const bytes = elfSymbolFixture();
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    v.setBigUint64(24, 0x1008n, true);
+    v.setBigUint64(32, 1800n, true);
+    v.setUint16(54, 56, true);
+    v.setUint16(56, 2, true);
+    for (const [i, offset, va, flags] of [[0, 1024, 0x1000, 5], [1, 1100, 0x2000, 4]]) {
+        const p = 1800 + i * 56;
+        v.setUint32(p, 1, true);
+        v.setUint32(p + 4, flags, true);
+        v.setBigUint64(p + 8, BigInt(offset), true);
+        v.setBigUint64(p + 16, BigInt(va), true);
+        v.setBigUint64(p + 32, i === 0 ? 64n : 80n, true);
+        v.setBigUint64(p + 40, i === 0 ? 64n : 80n, true);
+    }
+    v.setBigUint64(1200 + 2 * 24 + 16, 6n, true); // defined's call and return
+    v.setBigUint64(1500 + 2 * 24 + 8, 0x1020n, true);
+    bytes.set([0xe8, 3, 0, 0, 0, 0xc3], 1032); // defined -> hidden
+    bytes.set([0x48, 0x8d, 0x05, 0x11, 0x10, 0, 0, 0x48, 0x8d, 0x1d, 0x18, 0x10, 0, 0, 0xc3], 1040);
+    bytes[1056] = 0xc3;
+    bytes.set(Buffer.from('native hello\0'), 1140);
+    bytes.set(Buffer.from('wide!\0', 'utf16le'), 1154);
+    return bytes;
+}
+
+export function nativeCompareFixture() {
+    const a = nativeSymbolFixture();
+    const b = Buffer.from(a);
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    v.setBigUint64(24, 0x3008n, true);
+    v.setBigUint64(64 + 64 + 16, 0x3000n, true); // .text VA
+    v.setBigUint64(1800 + 16, 0x3000n, true); // executable PT_LOAD VA
+    v.setBigUint64(1200 + 2 * 24 + 8, 0x3008n, true);
+    v.setBigUint64(1200 + 2 * 24 + 16, 7n, true);
+    v.setBigUint64(1200 + 3 * 24 + 8, 0x3020n, true);
+    v.setBigUint64(1500 + 1 * 24 + 8, 0x300cn, true);
+    v.setBigUint64(1500 + 2 * 24 + 8, 0x3038n, true);
+    b.set([0xe8, 0x13, 0, 0, 0, 0x90, 0xc3], 1032); // moved named call target, inserted NOP
+    b[1056] = 0xc3;
+    b[1080] = 0xc3;
+    return { a, b };
+}
+
 export function peSymbolFixture(wide = true) {
     const bytes = Buffer.alloc(4096);
     const width = wide ? 8 : 4;
@@ -361,6 +405,36 @@ export function peAddressFixture(wide = true) {
         v.setUint32(at + 36, flags, true);
     }
     return { bytes, base, table };
+}
+
+export function peRuntimeFixture() {
+    const { bytes, base, table } = peAddressFixture();
+    const directory = 88 + 112 + 3 * 8;
+    bytes.writeUInt32LE(0x2000, directory);
+    bytes.writeUInt32LE(48, directory + 4);
+    const records = [[0x1010, 0x1018, 0x2050], [0x1040, 0x1044, 0x2058],
+        [0x108e, 0x1094, 0x2050], [0x1060, 0x1050, 0x2050]];
+    for (const [i, record] of records.entries()) for (const [j, value] of record.entries()) bytes.writeUInt32LE(value, 0x300 + i * 12 + j * 4);
+    bytes.fill(0x90, 0x210, 0x218);
+    bytes[0x218] = 0xc3;
+    bytes[0x240] = 0xc3;
+    bytes.set([1, 0, 0, 0], 0x350);
+    bytes.set([1, 0, 0, 0], 0x358);
+    return { bytes, base, table };
+}
+
+export function nativeFingerprintFixture() {
+    const { bytes: a, base } = peRuntimeFixture();
+    const b = Buffer.from(a);
+    // Two unnamed, verified PE bodies. The first is moved and calls the
+    // second; its call displacement changes while the remaining body bytes match.
+    a.set([0xe8, 0x2b, 0, 0, 0, 0xc3, 0x90, 0x90], 0x210);
+    b.writeUInt32LE(0x1020, 0x300);
+    b.writeUInt32LE(0x1028, 0x304);
+    b.set([0xe8, 0x1b, 0, 0, 0, 0xc3, 0x90, 0x90], 0x220);
+    a.set([0x31, 0xc0, 0xc3, 0x90], 0x240);
+    b.set([0x31, 0xc0, 0xc3, 0x90], 0x240);
+    return { a, b, base };
 }
 
 export function elfRelocationFixture(wide = true, little = true, relocatable = true, count = 70) {
@@ -660,4 +734,246 @@ export function peResourceFixture(wide = true, many = 0) {
     }
     writeTree(tree);
     return { bytes, root, resourceRva, section, directory, records, manifest, version, strings, raw };
+}
+
+// A linked ELF64 image with executable bytes, a read-only unwind segment and
+// an optional section table. The deliberately high VA exercises exact u64s.
+export function elfUnwindFixture({ sectionless = false, encoding = 0x1b, extended = false, version = 1, augmented = true, headerTable = true } = {}) {
+    const bytes = Buffer.alloc(4096);
+    const base = 0x8000000000400000n;
+    const code = base + 0x1000n, headerVA = base + 0x2000n, frameVA = base + 0x2080n;
+    const frameOffset = 0x480, headerOffset = 0x400;
+    const u16 = (at, value) => bytes.writeUInt16LE(value, at);
+    const u32 = (at, value) => bytes.writeUInt32LE(value, at);
+    const u64 = (at, value) => bytes.writeBigUInt64LE(BigInt(value), at);
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+    u16(16, 3); u16(18, 62); u32(20, 1); u64(24, code + 0x10n); u64(32, 64);
+    u16(52, 64); u16(54, 56); u16(56, 3);
+    const program = (i, type, flags, offset, va, length, memory = length) => {
+        const at = 64 + i * 56;
+        u32(at, type); u32(at + 4, flags); u64(at + 8, offset); u64(at + 16, va);
+        u64(at + 24, va); u64(at + 32, length); u64(at + 40, memory); u64(at + 48, 1);
+    };
+    program(0, 1, 5, 0x200, code, 0x80);
+    program(1, 1, 4, 0x400, headerVA, 0x400);
+    bytes.fill(0x90, 0x200, 0x280);
+    bytes.set([0xe8, 0x1b, 0, 0, 0, 0xc3], 0x210);
+    bytes.set([0x31, 0xc0, 0xc3, 0x90], 0x230);
+    let cursor = frameOffset;
+    const record = (body, wide = false) => {
+        const start = cursor;
+        if (wide) { u32(cursor, 0xffffffff); u64(cursor + 4, body.length); cursor += 12; }
+        else { u32(cursor, body.length); cursor += 4; }
+        bytes.set(body, cursor);
+        cursor += body.length;
+        return start;
+    };
+    const cie = [0, 0, 0, 0, version, ...(augmented ? [0x7a, 0x52, 0] : [0])];
+    if (version === 4) cie.push(8, 0);
+    cie.push(1, 0x78, 16);
+    if (augmented) cie.push(1, encoding);
+    while (cie.length % 4) cie.push(0);
+    record(cie);
+    const scalar = (value, format) => {
+        if (format === 1 || format === 9) {
+            let v = BigInt(value);
+            const out = [];
+            while (true) {
+                const byte = Number(v & 127n);
+                v >>= 7n;
+                const done = format === 1 ? v === 0n : (v === 0n && !(byte & 64)) || (v === -1n && !!(byte & 64));
+                out.push(byte | (done ? 0 : 128));
+                if (done) return out;
+            }
+        }
+        const width = { 0: 8, 2: 2, 3: 4, 4: 8, 8: 8, 10: 2, 11: 4, 12: 8 }[format];
+        return Array.from({ length: width }, (_, i) => Number((BigInt(value) >> BigInt(i * 8)) & 255n));
+    };
+    const records = [];
+    for (const [begin, length] of [[code + 0x10n, 6], [code + 0x30n, 4]]) {
+        const idOffset = cursor + (extended ? 12 : 4);
+        const pointerOffset = idOffset + 4;
+        const format = (augmented ? encoding : 0) & 15;
+        const relative = augmented && (encoding & 112) === 16;
+        const value = relative ? begin - (frameVA + BigInt(pointerOffset - frameOffset)) : begin;
+        const signed = format & 8 ? BigInt.asIntN(64, value) : value;
+        const body = [...scalar(idOffset - frameOffset, 3), ...scalar(signed, format), ...scalar(length, format)];
+        if (augmented) body.push(0);
+        while (body.length % 4) body.push(0);
+        const offset = record(body, extended);
+        records.push({ offset, idOffset, pointerOffset, begin, length, recordLength: cursor - offset });
+    }
+    const terminator = cursor;
+    u32(cursor, 0); cursor += 4;
+    const frameLength = cursor - frameOffset;
+    // The GNU header search table uses data-relative signed 32-bit entries.
+    bytes.set([1, 0x1b, headerTable ? 3 : 0xff, headerTable ? 0x3b : 0xff], headerOffset);
+    bytes.writeInt32LE(Number(frameVA - (headerVA + 4n)), headerOffset + 4);
+    let tableStart = headerOffset + 8;
+    if (headerTable) {
+        u32(tableStart, records.length); tableStart += 4;
+        for (const [i, entry] of records.entries()) {
+            bytes.writeInt32LE(Number(entry.begin - headerVA), tableStart + i * 8);
+            bytes.writeInt32LE(entry.offset - headerOffset, tableStart + i * 8 + 4);
+        }
+    }
+    program(2, 0x6474e550, 4, headerOffset, headerVA, tableStart - headerOffset + (headerTable ? 16 : 0));
+    if (!sectionless) {
+        u64(40, 0x900); u16(58, 64); u16(60, 5); u16(62, 1);
+        const names = Buffer.from('\0.shstrtab\0.text\0.eh_frame\0.eh_frame_hdr\0');
+        bytes.set(names, 0x880);
+        const section = (i, name, type, flags, offset, va, length) => {
+            const at = 0x900 + i * 64;
+            u32(at, names.indexOf(Buffer.from(name))); u32(at + 4, type); u64(at + 8, flags);
+            u64(at + 16, va); u64(at + 24, offset); u64(at + 32, length); u64(at + 48, 1);
+        };
+        section(1, '.shstrtab', 3, 0, 0x880, 0, names.length);
+        section(2, '.text', 1, 6, 0x200, code, 0x80);
+        section(3, '.eh_frame\0', 0x70000001, 2, frameOffset, frameVA, frameLength);
+        section(4, '.eh_frame_hdr', 1, 2, headerOffset, headerVA, tableStart - headerOffset + (headerTable ? 16 : 0));
+    }
+    return { bytes, base, code, frameOffset, frameLength, headerOffset, tableStart, records, terminator, program };
+}
+
+export function nativeBatchFixture() {
+    const { a, b, base } = nativeFingerprintFixture();
+    const routine = [0x55, 0x48, 0x89, 0xe5, 0x89, 0xc8, 0x83, 0xc0, 3, 0x31, 0xd2, 0x01, 0xd0, 0x83, 0xc0, 5, 0x5d, 0xc3];
+    a.writeUInt32LE(0x1010 + routine.length, 0x304);
+    b.writeUInt32LE(0x1020 + routine.length, 0x304);
+    a.set(routine, 0x210);
+    b.set(routine, 0x220);
+    b[0x228] = 9;
+    return { a, b, base };
+}
+
+export function arm64Words(words) {
+    const bytes = Buffer.alloc(words.length * 4);
+    for (const [i, word] of words.entries()) bytes.writeUInt32LE(word >>> 0, i * 4);
+    return bytes;
+}
+
+export function arm64Adrp(register, ip, target) {
+    const pages = ((target & ~0xfffn) - (ip & ~0xfffn)) >> 12n;
+    const immediate = Number(BigInt.asUintN(21, pages));
+    return (0x90000000 | ((immediate & 3) << 29) | ((immediate >>> 2) << 5) | register) >>> 0;
+}
+
+export function arm64Branch(ip, target, link = false) {
+    const immediate = Number(BigInt.asUintN(26, (target - ip) >> 2n));
+    return ((link ? 0x94000000 : 0x14000000) | immediate) >>> 0;
+}
+
+export function arm64ElfFixture({ sectionless = false } = {}) {
+    const fixture = elfUnwindFixture({ sectionless });
+    const { bytes, records, base } = fixture;
+    bytes.writeUInt16LE(183, 18);
+    const [first, second] = records.map(record => record.begin);
+    const target = base + 0x2200n;
+    bytes.writeInt32LE(16, records[0].pointerOffset + 4);
+    bytes.writeInt32LE(8, records[1].pointerOffset + 4);
+    for (let at = 0x200; at < 0x280; at += 4) bytes.writeUInt32LE(0xd503201f, at);
+    bytes.set(arm64Words([arm64Adrp(0, first, target), 0x91080000, arm64Branch(first + 8n, second, true), 0xd65f03c0]), 0x210);
+    bytes.set(arm64Words([0x11000c00, 0xd65f03c0]), 0x230);
+    bytes.write('ARM64 fixture string\0', 0x600);
+    return { ...fixture, first, second, target };
+}
+
+export function arm64PeFixture() {
+    const { bytes, base, table } = peAddressFixture();
+    bytes.writeUInt16LE(0xaa64, 68);
+    const directory = 88 + 112 + 3 * 8;
+    bytes.writeUInt32LE(0x2000, directory);
+    bytes.writeUInt32LE(48, directory + 4);
+    const records = [[0x1010, (4 << 2) | 1], [0x1040, 0x2050], [0x1060, (1 << 2) | 2],
+        [0x1070, 0x2003], [0x1080, 0x20fc], [0x1085, (1 << 2) | 1]];
+    for (const [i, [begin, data]] of records.entries()) {
+        bytes.writeUInt32LE(begin, 0x300 + i * 8);
+        bytes.writeUInt32LE(data, 0x304 + i * 8);
+    }
+    // Full .xdata with two-word extended header, one epilog scope and one unwind word.
+    bytes.writeUInt32LE(2, 0x350);
+    bytes.writeUInt32LE(1 | (1 << 16), 0x354);
+    bytes.writeUInt32LE(1, 0x358);
+    bytes.writeUInt32LE(0xe4, 0x35c);
+    bytes.writeUInt32LE(2 | (1 << 27), 0x3fc); // metadata beyond raw backing
+    for (let at = 0x200; at < 0x290; at += 4) bytes.writeUInt32LE(0xd503201f, at);
+    bytes.set(arm64Words([0xd503201f, arm64Branch(base + 0x1014n, base + 0x1040n, true), 0x11000c00, 0xd65f03c0]), 0x210);
+    bytes.set(arm64Words([0x11000400, 0xd65f03c0]), 0x240);
+    bytes.writeUInt32LE(0xd65f03c0, 0x260);
+    return { bytes, base, table };
+}
+
+export function machFixture(arm = false) {
+    const bytes = Buffer.alloc(0x350);
+    const base = 0x100000000n, cpu = arm ? 0x0100000c : 0x01000007, subtype = arm ? 0 : 3;
+    bytes.writeUInt32LE(0xfeedfacf, 0); bytes.writeUInt32LE(cpu, 4); bytes.writeUInt32LE(subtype, 8);
+    bytes.writeUInt32LE(2, 12); bytes.writeUInt32LE(4, 16); bytes.writeUInt32LE(216, 20);
+    const segment = 32, text = segment + 72;
+    bytes.writeUInt32LE(0x19, segment); bytes.writeUInt32LE(152, segment + 4); bytes.write('__TEXT', segment + 8);
+    bytes.writeBigUInt64LE(base, segment + 24); bytes.writeBigUInt64LE(0x300n, segment + 32);
+    bytes.writeBigUInt64LE(0x300n, segment + 48); bytes.writeUInt32LE(7, segment + 56); bytes.writeUInt32LE(5, segment + 60); bytes.writeUInt32LE(1, segment + 64);
+    bytes.write('__text', text); bytes.write('__TEXT', text + 16); bytes.writeBigUInt64LE(base + 0x200n, text + 32);
+    bytes.writeBigUInt64LE(0x20n, text + 40); bytes.writeUInt32LE(0x200, text + 48); bytes.writeUInt32LE(2, text + 52); bytes.writeUInt32LE(0x80000400, text + 64);
+    const main = segment + 152;
+    bytes.writeUInt32LE(0x80000028, main); bytes.writeUInt32LE(24, main + 4); bytes.writeBigUInt64LE(0x200n, main + 8);
+    const sym = main + 24;
+    bytes.writeUInt32LE(2, sym); bytes.writeUInt32LE(24, sym + 4); bytes.writeUInt32LE(0x300, sym + 8);
+    bytes.writeUInt32LE(2, sym + 12); bytes.writeUInt32LE(0x320, sym + 16); bytes.writeUInt32LE(16, sym + 20);
+    const starts = sym + 24;
+    bytes.writeUInt32LE(0x26, starts); bytes.writeUInt32LE(16, starts + 4); bytes.writeUInt32LE(0x340, starts + 8); bytes.writeUInt32LE(4, starts + 12);
+    bytes.set([0x80, 4, 0x10, 0], 0x340);
+    bytes.write('\0_entry\0_helper\0', 0x320);
+    for (let i = 0; i < 2; i++) { const at = 0x300 + i * 16; bytes.writeUInt32LE(i ? 8 : 1, at); bytes[at + 4] = 15; bytes[at + 5] = 1; bytes.writeBigUInt64LE(base + BigInt(0x200 + i * 16), at + 8); }
+    if (arm) {
+        bytes.set(arm64Words([0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0, 0xa9bf7bfd, 0x910003fd, 0xa8c17bfd, 0xd65f03c0]), 0x200);
+    } else {
+        bytes.fill(0x90, 0x200, 0x220);
+        bytes.set([0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], 0x200); bytes.set([0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], 0x210);
+    }
+    return { bytes, base, cpu, subtype };
+}
+
+export function machUniversalFixture(wide = false) {
+    const a = machFixture(), b = machFixture(true), bytes = Buffer.alloc(0x3000), stride = wide ? 32 : 20;
+    bytes.writeUInt32BE(wide ? 0xcafebabf : 0xcafebabe, 0); bytes.writeUInt32BE(2, 4);
+    for (const [i, fixture] of [a, b].entries()) {
+        const at = 8 + i * stride, offset = 0x1000 * (i + 1);
+        bytes.writeUInt32BE(fixture.cpu, at); bytes.writeUInt32BE(fixture.subtype, at + 4);
+        if (wide) { bytes.writeBigUInt64BE(BigInt(offset), at + 8); bytes.writeBigUInt64BE(BigInt(fixture.bytes.length), at + 16); bytes.writeUInt32BE(12, at + 24); }
+        else { bytes.writeUInt32BE(offset, at + 8); bytes.writeUInt32BE(fixture.bytes.length, at + 12); bytes.writeUInt32BE(12, at + 16); }
+        bytes.set(fixture.bytes, offset);
+    }
+    return { bytes, a, b };
+}
+
+export function dwarfFixture() {
+    const bytes = Buffer.alloc(0x1000), base = 0x400000n, start = base + 0x200n, sections = 0x800;
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0); bytes.writeUInt16LE(2, 16); bytes.writeUInt16LE(62, 18);
+    bytes.writeUInt32LE(1, 20); bytes.writeBigUInt64LE(start, 24); bytes.writeBigUInt64LE(64n, 32); bytes.writeBigUInt64LE(BigInt(sections), 40);
+    bytes.writeUInt16LE(64, 52); bytes.writeUInt16LE(56, 54); bytes.writeUInt16LE(1, 56); bytes.writeUInt16LE(64, 58); bytes.writeUInt16LE(6, 60); bytes.writeUInt16LE(5, 62);
+    bytes.writeUInt32LE(1, 64); bytes.writeUInt32LE(5, 68); bytes.writeBigUInt64LE(base, 80); bytes.writeBigUInt64LE(base, 88); bytes.writeBigUInt64LE(BigInt(bytes.length), 96); bytes.writeBigUInt64LE(BigInt(bytes.length), 104); bytes.writeBigUInt64LE(0x1000n, 112);
+    bytes.set([0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3, 0x90], 0x200);
+    const abbrev = Buffer.from([1,0x11,1, 3,8, 0x10,0x17, 0x11,1, 0,0,
+        2,0x2e,0, 3,8, 0x11,1, 0x12,6, 0x3a,0x0b, 0x3b,0x0b, 0x49,0x13, 0,0,
+        3,0x24,0, 3,8, 0x0b,0x0b, 0x3e,0x0b, 0,0,
+        4,0x13,1, 3,8, 0x0b,0x0b, 0,0,
+        5,0x0d,0, 3,8, 0x49,0x13, 0x38,0x0b, 0,0, 0]);
+    const info = Buffer.alloc(256); let cursor = 4;
+    function u8(value) { info[cursor++] = value; } function u32(value) { info.writeUInt32LE(value, cursor); cursor += 4; } function u64(value) { info.writeBigUInt64LE(value, cursor); cursor += 8; } function str(value) { cursor += info.write(value, cursor); u8(0); }
+    info.writeUInt16LE(4, cursor); cursor += 2; u32(0); u8(8); u8(1); str('sample.c'); u32(0); u64(start);
+    u8(2); str('helper'); u64(start); u32(7); u8(1); u8(12); const typePointer = cursor; u32(0);
+    const intOffset = cursor; u8(3); str('int'); u8(4); u8(5); info.writeUInt32LE(intOffset, typePointer);
+    u8(4); str('Packet'); u8(4); u8(5); str('tag'); u32(intOffset); u8(0); u8(0); u8(0);
+    info.writeUInt32LE(cursor - 4, 0);
+    const line = Buffer.alloc(256); let at = 4; line.writeUInt16LE(4, at); at += 2; const headerLengthAt = at; at += 4; const headerStart = at;
+    line.set([1,1,1,0xfb,14,13,0,1,1,1,1,0,0,0,1,0,0,1,0], at); at += 19;
+    at += line.write('sample.c', at); line.set([0,0,0,0,0], at); at += 5;
+    line.writeUInt32LE(at - headerStart, headerLengthAt);
+    line.set([0,9,2], at); at += 3; line.writeBigUInt64LE(start, at); at += 8;
+    line.set([1,2,4,3,1,1,2,3,0,1,1], at); at += 11; line.writeUInt32LE(at - 4, 0);
+    const names = Buffer.from('\0.text\0.debug_info\0.debug_abbrev\0.debug_line\0.shstrtab\0');
+    for (const [i, [name, offset, data, flags, address]] of [['.text',0x200,bytes.subarray(0x200,0x208),6,start],['.debug_info',0x300,info.subarray(0,cursor),0,0n],['.debug_abbrev',0x400,abbrev,0,0n],['.debug_line',0x500,line.subarray(0,at),0,0n],['.shstrtab',0x600,names,0,0n]].entries()) {
+        bytes.set(data, offset); const s = sections + (i + 1) * 64; bytes.writeUInt32LE(names.indexOf(name), s); bytes.writeUInt32LE(i === 4 ? 3 : 1, s + 4); bytes.writeBigUInt64LE(BigInt(flags), s + 8); bytes.writeBigUInt64LE(address, s + 16); bytes.writeBigUInt64LE(BigInt(offset), s + 24); bytes.writeBigUInt64LE(BigInt(data.length), s + 32); bytes.writeBigUInt64LE(1n, s + 48);
+    }
+    return { bytes, start };
 }

@@ -2,12 +2,17 @@ import { MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, NOT_FOUND } from './engi
 import { setupAnalysis } from './analysis.js';
 import { setupSymbols } from './symbols.js';
 import { setupWasmCode } from './wasm-code.js';
+import { setupNativeCode } from './native-code.js';
 import { setupAddresses } from './addresses.js';
 import { setupRelocations } from './relocations.js';
 import { setupDynamic } from './dynamic.js';
 import { setupResources } from './resources.js';
+import { setupDebugView } from './debug-view.js';
 import { setupAlignment } from './alignment.js';
+import { setupNativeComparison } from './native-compare-view.js';
 import { setupSearch } from './search.js';
+import { setupWorkspaces } from './workspace-view.js';
+import { setupJournal } from './journal-view.js';
 import { parseHex, parseSearchPattern } from './patterns.js';
 
 const $ = id => document.getElementById(id);
@@ -65,7 +70,19 @@ const hex = (value, width = 8) => '0x' + value.toString(16).toUpperCase().padSta
 const bytesLabel = n => n.toLocaleString('en-US') + ' B';
 const totalLength = () => Math.max(state.primary?.length ?? 0, state.comparison?.length ?? 0);
 const inspectorOptions = {
-    rpc, getState: () => state, element, hex, bytesLabel,
+    rpc, getState: () => state, element, hex, bytesLabel, getBusy: () => busy,
+    setNativeArchitecture: (side, architecture) => action(async () => {
+        try { await rpc('nativeSetArchitecture', { side, architecture }); workspaces.changed(); }
+        finally { nativeComparison.reset(); await nativeView.reset(); }
+        status('Raw instruction architecture set to ' + (architecture === 'arm64' ? 'ARM64' : 'x86-64') + '.');
+    }),
+    bookmarkRange: async (side, offset, length, title) => {
+        if (busy) return;
+        try {
+            await selectOffset(offset, side, false, offset + length - 1);
+            showTab('journal'); journal.setMode('notes'); journal.begin(); $('note-title').value = title;
+        } catch (error) { status(error.message, true); }
+    },
     getSelection: () => ({ side: selection.side, ...range() }),
     downloadBytes,
     reportError: error => status(error.message, true),
@@ -78,17 +95,20 @@ const inspectorOptions = {
 };
 const analysis = setupAnalysis(inspectorOptions);
 const codeView = setupWasmCode(inspectorOptions);
+const nativeView = setupNativeCode(inspectorOptions);
 const addressView = setupAddresses(inspectorOptions);
 const relocationView = setupRelocations(inspectorOptions);
 const dynamicView = setupDynamic(inspectorOptions);
 const resourceView = setupResources(inspectorOptions);
-const symbols = setupSymbols({ ...inspectorOptions, codeView, addressView, relocationView, dynamicView, resourceView });
+const debugView = setupDebugView({ ...inspectorOptions, openNative: address => { symbols.setMode('native'); nativeView.openAddress(address); } });
+const symbols = setupSymbols({ ...inspectorOptions, codeView, nativeView, addressView, relocationView, dynamicView, resourceView, debugView });
+const nativeComparison = setupNativeComparison({ ...inspectorOptions, getBusy: () => busy });
 const alignment = setupAlignment({
-    ...inspectorOptions,
+    ...inspectorOptions, nativeComparison,
     getBusy: () => busy,
     applyChange: (id, index) => action(async () => {
         const next = await rpc('applyAlignedChange', { id, index });
-        updateMetadata(next);
+        updateMetadata(next, true);
         await loadPage(false);
         await selectOffset(next.editOffset, 'primary', false, next.editOffset + Math.max(0, next.editLength - 1));
         status('Aligned change applied to file A.');
@@ -107,7 +127,7 @@ const searchResults = setupSearch({
     onHighlightChanged: () => renderRows(),
     applyReplacement: id => action(async () => {
         const next = await rpc('applyReplacement', { id });
-        updateMetadata(next);
+        updateMetadata(next, true);
         await loadPage(false);
         if (next.editOffset !== undefined) {
             await selectOffset(next.editOffset, 'primary', false, next.editOffset + Math.max(0, next.editLength - 1));
@@ -116,6 +136,69 @@ const searchResults = setupSearch({
     })
 });
 
+
+const journal = setupJournal({ ...inspectorOptions, onNotesChanged: () => workspaces.changed(), onHighlightChanged: () => renderRows(),
+    applyPatch: id => action(async () => {
+        const next = await rpc('patchApply', { id });
+        updateMetadata(next, true);
+        await loadPage(false);
+        await selectOffset(next.editOffset, 'primary', false, next.editOffset + Math.max(0, next.editLength - 1));
+        status('Staged edit applied to file A.');
+    }) });
+const workspaces = setupWorkspaces({ rpc, getState: () => state, getBusy: () => busy, action,
+    captureView, restoreView, confirmDiscard, downloadBlob, status, element, bytesLabel, onSaved: () => journal.markSaved() });
+
+function selectedView(attribute) {
+    return document.querySelector(`[data-${attribute}][aria-pressed="true"]`).getAttribute('data-' + attribute);
+}
+
+function captureView() {
+    return {
+        selection: { ...selection }, page, scrollTop: Math.round($('hex-scroll').scrollTop), scrollLeft: Math.round($('hex-scroll').scrollLeft),
+        tab: currentTab, structureMode: selectedView('structure-view'), structureSide: $('structure-side').value,
+        compareMode: selectedView('compare-view'), analysisMode: selectedView('analysis-view'), analysisSide: $('analysis-side').value,
+        searchView: selectedView('search-view'), searchSide: searchResults.currentSide(),
+        endian: $('endian').value, searchMode: $('search-mode').value, search: $('search').value,
+        strings: analysis.workspaceState(), symbols: symbols.workspaceState(), wasmFunction: codeView.workspaceFunction(),
+        native: nativeView.workspaceState(), diff: nativeComparison.workspaceState(), journalMode: journal.getMode(), annotations: journal.snapshot()
+    };
+}
+
+async function restoreView({ state: next, view }) {
+    // Deactivate inspectors before replacing buffers so stale asynchronous
+    // reports cannot publish into the restored session.
+    showTab('value');
+    selection = view.selection;
+    page = view.page;
+    $('endian').value = view.endian;
+    $('search-mode').value = view.searchMode;
+    $('search').value = view.search;
+    $('search-mode').onchange();
+    $('patch').value = '';
+    updateMetadata(next);
+    journal.restore(view.annotations ?? []);
+    journal.setMode(view.journalMode ?? 'notes');
+    $('structure-side').value = view.structureSide;
+    $('analysis-side').value = view.analysisSide;
+    renderStructure();
+    symbols.setMode(view.structureMode);
+    symbols.restoreWorkspaceState(view.symbols);
+    analysis.restoreWorkspaceState(view.strings);
+    document.querySelector(`[data-compare-view="${view.compareMode}"]`).click();
+    document.querySelector(`[data-analysis-view="${view.analysisMode}"]`).click();
+    searchResults.prepare(view.searchSide);
+    document.querySelector(`[data-search-view="${view.searchView}"]`).click();
+    await loadPage(true);
+    showTab(view.tab);
+    if (view.tab === 'structure' && view.structureMode === 'native') await nativeView.restoreWorkspaceState(view.native);
+    if (view.tab === 'structure' && view.structureMode === 'code' && view.wasmFunction !== null) codeView.openFunction(view.wasmFunction);
+    if (view.tab === 'diff' && view.compareMode === 'code') nativeComparison.restoreWorkspaceState(view.diff);
+    if (view.tab === 'search' && view.searchView === 'matches' && view.search) searchResults.scan();
+    $('hex-scroll').scrollTop = view.scrollTop;
+    $('hex-scroll').scrollLeft = view.scrollLeft;
+    renderRows();
+    updateSelection();
+}
 
 const selectedFile = () => state[selection.side];
 const range = () => {
@@ -132,7 +215,8 @@ function updateControls() {
     $('close-compare').disabled = busy;
     $('undo').disabled = !state.canUndo || busy;
     $('redo').disabled = !state.canRedo || busy;
-    $('copy').disabled = !range().length || busy;
+    $('copy').disabled = $('bookmark-selection').disabled = !range().length || busy;
+    journal.updateControls();
     $('prev-diff').disabled = $('next-diff').disabled = !state.differences || busy;
     $('create-bps').disabled = $('export-b').disabled = $('bps-direction').disabled = !state.comparison || busy;
     $('apply-bps').disabled = !open || busy;
@@ -141,7 +225,9 @@ function updateControls() {
     const mode = $('edit-mode').value;
     $('patch').disabled = !editable || mode === 'delete';
     $('apply').disabled = !editable || (mode === 'delete' && !range().length);
+    nativeView.updateControls();
     alignment.updateControls();
+    workspaces.updateControls();
     $('find-prev').disabled = $('find-next').disabled = $('find-all').disabled = !open || busy;
     searchResults.updateControls();
 }
@@ -160,8 +246,9 @@ async function action(callback) {
     }
 }
 
-function updateMetadata(next) {
+function updateMetadata(next, preserveNative = false) {
     state = next;
+    workspaces.changed();
     $('empty').hidden = !!state.primary;
     $('workspace').hidden = !state.primary;
     if (!state.primary) return;
@@ -185,29 +272,33 @@ function updateMetadata(next) {
     lastDiff = null;
     renderHeading();
     renderStructure();
-    symbols.reset();
+    symbols.reset({ preserveNative });
     renderDiff();
-    alignment.reset();
+    alignment.reset({ preserveCode: preserveNative });
     analysis.reset();
     searchResults.reset();
+    journal.reset();
     updateSelection();
     updateControls();
 }
 
 function confirmDiscard() {
-    return !state.dirty || window.confirm('Discard the current unsaved edits? Export a copy first to keep them.');
+    return (!state.dirty && !journal.hasUnsaved()) || workspaces.isSaved() || window.confirm('Discard the current unsaved edits or bookmarks? Export a copy or save a workspace first to keep them.');
 }
 
 async function openFile(file, side) {
     if (!file) return;
     if (file.size > MAX_FILE_BYTES) { status('Files are limited to 64 MiB.', true); return; }
     if (side === 'primary' && !confirmDiscard()) return;
+    if (side === 'comparison' && journal.hasNotes('comparison') && !workspaces.isSaved() && !window.confirm('Replace file B and discard its current bookmarks?')) return;
     await action(async () => {
         status('Opening ' + file.name + '…');
         const next = await rpc('open', { file, side });
+        journal.clearSide(side);
         if (side === 'primary') {
             selection = { side: 'primary', anchor: 0, cursor: 0 };
             page = 0;
+            workspaces.changed(true);
         }
         updateMetadata(next);
         await loadPage(true);
@@ -230,7 +321,8 @@ $('comparison-file').onchange = event => {
     openFile(file, 'comparison');
 };
 $('close-compare').onclick = () => action(async () => {
-    updateMetadata(await rpc('closeComparison'));
+    if (journal.hasNotes('comparison') && !workspaces.isSaved() && !window.confirm('Remove file B and its current bookmarks?')) return;
+    const next = await rpc('closeComparison'); journal.clearSide('comparison'); updateMetadata(next);
     await loadPage(false);
     status('Comparison removed.');
 });
@@ -250,7 +342,7 @@ document.addEventListener('drop', event => {
     if (files.length > 0) openFile(files[0], 'primary');
 });
 window.addEventListener('beforeunload', event => {
-    if (state.dirty) { event.preventDefault(); event.returnValue = ''; }
+    if ((state.dirty || journal.hasUnsaved()) && !workspaces.isSaved()) { event.preventDefault(); event.returnValue = ''; }
 });
 
 function renderHeading() {
@@ -289,8 +381,9 @@ function renderRows() {
             const difference = !!state.comparison && (alignment.isAligned() ? alignment.isHighlighted(side, offset) : byte !== other[i]);
             const isSelected = side === selection.side && offset >= selected.start && offset < selected.start + selected.length;
             const isMatch = byte !== undefined && searchResults.isHighlighted(side, offset);
+            const bookmarked = byte !== undefined && journal.isMarked(side, offset);
             for (const [parent, type, text] of [[hexes, 'byte', byte === undefined ? '··' : HEX[byte]], [ascii, 'char', byte === undefined ? ' ' : byte >= 32 && byte < 127 ? String.fromCharCode(byte) : '·']]) {
-                const cell = element('span', type + (byte === undefined ? ' missing' : '') + (difference ? ' changed' : '') + (isMatch ? ' match' : '') + (isSelected ? ' selected' : '') + (isSelected && offset === selection.cursor ? ' cursor' : ''), text);
+                const cell = element('span', type + (byte === undefined ? ' missing' : '') + (difference ? ' changed' : '') + (isMatch ? ' match' : '') + (bookmarked ? ' bookmark' : '') + (isSelected ? ' selected' : '') + (isSelected && offset === selection.cursor ? ' cursor' : ''), text);
                 if (byte !== undefined) {
                     cell.dataset.offset = offset;
                     cell.dataset.side = side;
@@ -416,6 +509,7 @@ function showTab(tab) {
     symbols.setActive(tab === 'structure');
     alignment.setActive(tab === 'diff');
     searchResults.setActive(tab === 'search');
+    journal.setActive(tab === 'journal');
 }
 document.querySelectorAll('.tab').forEach(button => button.onclick = () => showTab(button.dataset.tab));
 
@@ -485,11 +579,33 @@ function renderStructure() {
     if (report.fields.length) nodes.push(element('h3', 'subheading', 'Header fields'));
     for (const field of report.fields) nodes.push(row(field.name, field.value, hex(field.offset) + ' · ' + bytesLabel(field.length), field.offset, field.length, true));
     if (report.regions.length) nodes.push(element('h3', 'subheading', 'Regions'));
-    for (const region of report.regions) nodes.push(row(region.name, region.kind, (region.selectable ? hex(region.offset) + ' · ' + bytesLabel(region.length) : 'No selectable file bytes') + (region.detail ? ' · ' + region.detail : ''), region.offset, region.length, region.selectable));
+    for (const [index, region] of report.regions.entries()) {
+        nodes.push(row(region.name, region.kind, (region.selectable ? hex(region.offset) + ' · ' + bytesLabel(region.length) : 'No selectable file bytes') + (region.detail ? ' · ' + region.detail : ''), region.offset, region.length, region.selectable));
+        if (region.kind === 'Slice' && region.selectable) {
+            const actions = element('div', 'address-actions');
+            const open = element('button', 'button compact', 'Open ' + region.name + ' slice as B');
+            const download = element('button', 'button compact', 'Download slice');
+            open.onclick = () => action(async () => {
+                if (journal.hasNotes('comparison') && !workspaces.isSaved() && !window.confirm('Replace file B and discard its current bookmarks?')) return;
+                const next = await rpc('machSlice', { side, index }); journal.clearSide('comparison'); updateMetadata(next);
+                $('structure-side').value = 'comparison';
+                renderStructure();
+                symbols.reset({ syncNative: true });
+                await loadPage(false);
+                status('Opened Mach-O slice as file B.');
+            });
+            download.onclick = () => action(async () => {
+                const file = await rpc('machSlice', { side, index, download: true });
+                downloadBytes(file.name, file.bytes);
+            });
+            actions.append(open, download);
+            nodes.push(actions);
+        }
+    }
     if (!report.fields.length && !report.regions.length) nodes.push(element('p', 'small-note', 'Open the hex view and data inspector to explore raw bytes.'));
     host.replaceChildren(...nodes);
 }
-$('structure-side').onchange = () => { renderStructure(); symbols.reset(); };
+$('structure-side').onchange = () => { renderStructure(); symbols.reset({ syncNative: true }); };
 
 function renderDiff() {
     const host = $('diff-report');
@@ -576,7 +692,7 @@ $('edit-form').onsubmit = event => {
         if (removed > MAX_EDIT_BYTES) throw new Error('Each edit is limited to 1 MiB.');
         if (selected.start + removed > state.primary.length) throw new Error('Overwrite exceeds file length. Use Insert or Replace.');
         const next = await rpc('edit', { offset: selected.start, removed, bytes });
-        updateMetadata(next);
+        updateMetadata(next, true);
         await loadPage(false);
         await selectOffset(selected.start, 'primary', false, selected.start + Math.max(0, bytes.length - 1));
         $('patch').value = '';
@@ -586,7 +702,7 @@ $('edit-form').onsubmit = event => {
 function history(direction) {
     return action(async () => {
         const next = await rpc(direction);
-        updateMetadata(next);
+        updateMetadata(next, true);
         await loadPage(false);
         if (next.editOffset !== undefined) await selectOffset(next.editOffset, 'primary');
         status(direction === 'undo' ? 'Edit undone.' : 'Edit redone.');
@@ -594,6 +710,7 @@ function history(direction) {
 }
 $('undo').onclick = () => history('undo');
 $('redo').onclick = () => history('redo');
+$('bookmark-selection').onclick = () => { showTab('journal'); journal.setMode('notes'); journal.begin(); };
 $('copy').onclick = () => action(async () => {
     const selected = range();
     const bytes = await rpc('copy', { side: selection.side, offset: selected.start, length: selected.length });
@@ -601,7 +718,11 @@ $('copy').onclick = () => action(async () => {
     status('Copied ' + bytesLabel(bytes.length) + ' as hex.');
 });
 function downloadBytes(name, bytes) {
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    downloadBlob(name, new Blob([bytes], { type: 'application/octet-stream' }));
+}
+
+function downloadBlob(name, blob) {
+    const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = name;
@@ -609,7 +730,7 @@ function downloadBytes(name, bytes) {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    status('Exported ' + name + ' · ' + bytesLabel(bytes.length));
+    status('Exported ' + name + ' · ' + bytesLabel(blob.size));
 }
 
 function exportFile(side) {
@@ -633,7 +754,8 @@ $('bps-file').onchange = event => {
     if (file.size > MAX_BPS_BYTES) { status('BPS patches are limited to 65 MiB.', true); return; }
     action(async () => {
         status('Verifying and applying ' + file.name + '…');
-        updateMetadata(await rpc('applyBps', { file }));
+        if (journal.hasNotes('comparison') && !workspaces.isSaved() && !window.confirm('Replace file B and discard its current bookmarks?')) return;
+        const next = await rpc('applyBps', { file }); journal.clearSide('comparison'); updateMetadata(next);
         await loadPage(false);
         showTab('diff');
         status('BPS patch verified. Result opened as file B.');

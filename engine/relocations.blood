@@ -35,6 +35,8 @@ priv struct RelocationScan {
     pub seen: u64
     pub records: u64
     pub query: str
+    pub page_limit: u64
+    pub linkage_only: bool
 }
 
 priv fn relocation_warning(mut scan: RelocationScan, message: str) {
@@ -63,7 +65,10 @@ priv fn collect_relocation(mut scan: RelocationScan, move entry: RelocationEntry
         !std.text.contains(entry.target_section, scan.query) && !std.text.contains(entry.encoding, scan.query) {
         return false
     }
-    if scan.page.entries.len() >= SYMBOL_PAGE_SIZE {
+    if scan.linkage_only && (entry.address_kind != "VA" || entry.symbol == "" || entry.target_length < 8 ||
+        (entry.type_name != "R_X86_64_GLOB_DAT" && entry.type_name != "R_X86_64_JUMP_SLOT" &&
+         entry.type_name != "R_AARCH64_GLOB_DAT" && entry.type_name != "R_AARCH64_JUMP_SLOT")) { return false }
+    if scan.page.entries.len() >= scan.page_limit {
         scan.page.next = position.to_u32()
         return true
     }
@@ -78,11 +83,11 @@ priv fn relocation_signed(value: u64, width: u64) -> str {
     "${extended.to_i64()}"
 }
 
-pub fn inspect_relocations(data: [u8], from: u64, query: str) -> RelocationPage {
+priv fn inspect_relocations_bounded(data: [u8], from: u64, query: str, page_limit: u64, linkage_only: bool) -> RelocationPage {
     let scan = RelocationScan {
         page: RelocationPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND },
-        parser: SymbolScan { page: SymbolPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND }, from: 0, seen: 0, category: 0, query: "" },
-        from: from, seen: 0, records: 0, query: query.clone()
+        parser: SymbolScan { page: SymbolPage { format: "Raw", entries: [], warnings: [], next: NOT_FOUND }, from: 0, seen: 0, category: 0, query: "", page_limit: SYMBOL_PAGE_SIZE, file_backed_only: false },
+        from: from, seen: 0, records: 0, query: query.clone(), page_limit: page_limit, linkage_only: linkage_only
     }
     if data.len() > MAX_FILE_BYTES || from > SYMBOL_SCAN_LIMIT || query.len() > 512 {
         relocation_warning(mut scan, "Relocation scan settings exceed the supported limits.")
@@ -97,6 +102,19 @@ pub fn inspect_relocations(data: [u8], from: u64, query: str) -> RelocationPage 
         image_warning(mut scan.page.warnings, scan.parser.page.warnings[i])
     }
     scan.page
+}
+
+pub fn inspect_relocations(data: [u8], from: u64, query: str) -> RelocationPage {
+    inspect_relocations_bounded(data, from, query, SYMBOL_PAGE_SIZE, false)
+}
+
+@export("bl_native_slots") pub fn export_native_slots(data: [u8], mut out: [u8]) -> u32 {
+    let page = inspect_relocations_bounded(data, 0, "", 2048, true)
+    let encoded = std.json.encode(page)
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
 }
 
 @export("bl_relocations") pub fn export_relocations(data: [u8], from: u32, query: [u8], mut out: [u8]) -> u32 {

@@ -1,6 +1,19 @@
 import { BinaryEngine, MAX_FILE_BYTES, MAX_EDIT_BYTES, MAX_BPS_BYTES, MAX_BATCH_MATCHES, NOT_FOUND } from './engine.js';
 
+import { NativeDecoder, nativeLayout, nativeDisassemble, nativeSymbolIndex, nativeSymbolAddress, nativeReferenceAddress, NATIVE_ARCHITECTURES } from './native-engine.js';
+import { NativeCodeIndex } from './native-index.js';
+import { DebugCatalog } from './debug-info.js';
+import { nativeFunctionPairs, compareNativeReports } from './native-compare.js';
+import { NativeFingerprintCatalog, fingerprintState, fingerprintQuery, fingerprintExport } from './native-fingerprints.js';
+import { NativeBatchDiff, batchDiffCsv } from './native-batch-diff.js';
+import { encodeWorkspace, decodeWorkspace, verifyHistoryPatch, patchSize, HISTORY_COUNT, HISTORY_LIMIT } from './workspace-format.js';
+import { listWorkspaces, saveWorkspace, readWorkspace, deleteWorkspace } from './workspace-store.js';
+import { MAX_JOURNAL_PATCH_BYTES, describeJournalPatch, exportJournalPatch, importJournalPatch, previewJournalPatch } from './patch-journal.js';
+
 const ready = BinaryEngine.load();
+let nativeReady;
+let nativeFiles = new WeakMap();
+let nativeBatch = null;
 let primary = null;
 let comparison = null;
 let undo = [];
@@ -18,14 +31,24 @@ let codeSession = null;
 let codeSerial = 0;
 let resourceSession = null;
 let resourceSerial = 0;
+let stagedEdit = null;
+let stagedSerial = 0;
 
-const historyLimit = 8 * 1024 * 1024;
+function nativeFile(engine, entry) {
+    const buffer = entry.buffer;
+    let cached = nativeFiles.get(buffer);
+    if (!cached) {
+        cached = { layout: nativeLayout(engine, buffer, entry.rawArchitecture ?? 'x86-64'), symbols: null, index: null };
+        nativeFiles.set(buffer, cached);
+    }
+    return cached;
+}
 
 function metadata() {
     return {
         primary: primary && { name: primary.name, length: primary.buffer.length },
         comparison: comparison && { name: comparison.name, length: comparison.buffer.length, report: comparison.report },
-        report, differences, dirty: revision !== 0, canUndo: undo.length > 0, canRedo: redo.length > 0
+        report, differences, revision, dirty: revision !== 0, canUndo: undo.length > 0, canRedo: redo.length > 0
     };
 }
 
@@ -34,17 +57,14 @@ function refresh(engine) {
     differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
 }
 
-function patchSize(patch) {
-    return patch.batch
-        ? patch.offsets.byteLength + patch.before.length + patch.after.length * patch.offsets.length
-        : patch.before.length + patch.after.length;
-}
-
 function invalidateDerivedState() {
+    nativeFiles = new WeakMap();
+    nativeBatch = null;
     alignmentCache = null;
     replacementPlan = null;
     codeSession = null;
     resourceSession = null;
+    stagedEdit = null;
 }
 
 function rememberPatch(patch) {
@@ -52,7 +72,7 @@ function rememberPatch(patch) {
     redo = [];
     undo.push(patch);
     historyBytes += patchSize(patch);
-    while (undo.length > 128 || historyBytes > historyLimit) {
+    while (undo.length > HISTORY_COUNT || historyBytes > HISTORY_LIMIT) {
         historyBytes -= patchSize(undo.shift());
     }
     revision = patch.revision;
@@ -71,6 +91,7 @@ function editPrimary(engine, offset, removed, bytes) {
     }
     const before = engine.read(primary.buffer, offset, removed);
     if (before.length === bytes.length && before.every((byte, i) => byte === bytes[i])) return metadata();
+    if (nextRevision === Number.MAX_SAFE_INTEGER) throw new Error('The edit revision limit has been reached.');
     apply(engine, offset, removed, bytes);
     const patch = { offset, before, after: bytes, previous: revision, revision: ++nextRevision };
     rememberPatch(patch);
@@ -145,6 +166,7 @@ function applyReplacement(engine, id) {
         return { ...metadata(), replacedCount: 0 };
     }
     const patch = { batch: true, offset: offsets[0], offsets, width, before, after: replacement, previous: revision };
+    if (nextRevision === Number.MAX_SAFE_INTEGER) throw new Error('The edit revision limit has been reached.');
     applyBatch(engine, patch, false);
     patch.revision = ++nextRevision;
     rememberPatch(patch);
@@ -188,9 +210,63 @@ function resourceEntry(engine, { id, index }) {
     return { entry, resource };
 }
 
+async function snapshotWorkspace(engine, { name, view }) {
+    if (!primary) throw new Error('Open a primary file before saving a workspace.');
+    const file = entry => ({ name: entry.name, bytes: engine.read(entry.buffer), architecture: entry.rawArchitecture ?? 'x86-64' });
+    return encodeWorkspace({ name, view, primary: file(primary), comparison: comparison ? file(comparison) : null,
+        undo, redo, revision, nextRevision });
+}
+
+async function restoreWorkspace(engine, blob) {
+    const snapshot = await decodeWorkspace(blob);
+    let a, b, count;
+    function upload(file) {
+        const buffer = engine.upload(file.bytes);
+        try { return { name: file.name, rawArchitecture: file.architecture, buffer, report: engine.inspect(buffer) }; }
+        catch (error) { engine.free(buffer); throw error; }
+    }
+    try {
+        a = upload(snapshot.primary);
+        if (snapshot.comparison) b = upload(snapshot.comparison);
+        count = b ? engine.diffCount(a.buffer, b.buffer) : null;
+    } catch (error) {
+        engine.free(a?.buffer);
+        engine.free(b?.buffer);
+        throw error;
+    }
+    // Publish the replacement only after decoding and validating both files.
+    engine.free(primary?.buffer);
+    engine.free(comparison?.buffer);
+    primary = a;
+    comparison = b ?? null;
+    undo = snapshot.undo;
+    redo = snapshot.redo;
+    historyBytes = snapshot.historyBytes;
+    revision = snapshot.revision;
+    nextRevision = snapshot.nextRevision;
+    report = a.report;
+    differences = count;
+    invalidateDerivedState();
+    return { state: metadata(), view: snapshot.view, name: snapshot.name };
+}
+
 async function handle(engine, action, params) {
     const { offset, length, file, side } = params;
     switch (action) {
+        case 'workspaceList': return listWorkspaces();
+        case 'workspaceSave': {
+            const blob = await snapshotWorkspace(engine, params);
+            return saveWorkspace({ name: params.name, primary: { name: primary.name, length: primary.buffer.length },
+                comparison: comparison ? { name: comparison.name, length: comparison.buffer.length } : null, blob, expected: params.expected });
+        }
+        case 'workspaceExport': return snapshotWorkspace(engine, params);
+        case 'workspaceDownload': return (await readWorkspace(params.expected)).blob;
+        case 'workspaceLoad': {
+            const { entry, blob } = await readWorkspace(params.expected);
+            return { ...await restoreWorkspace(engine, blob), entry };
+        }
+        case 'workspaceImport': return restoreWorkspace(engine, file);
+        case 'workspaceDelete': await deleteWorkspace(params.expected); return null;
         case 'open': {
             if (side !== 'primary' && side !== 'comparison') throw new Error('Invalid file slot.');
             if (side === 'comparison' && !primary) throw new Error('Open a primary file first.');
@@ -219,6 +295,28 @@ async function handle(engine, action, params) {
             }
             invalidateDerivedState();
             differences = primary && comparison ? engine.diffCount(primary.buffer, comparison.buffer) : null;
+            return metadata();
+        }
+        case 'machSlice': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry || !primary) throw new Error('Open a universal binary first.');
+            const structure = engine.inspect(entry.buffer);
+            const region = structure.regions[params.index];
+            if (structure.format !== 'Mach-O Universal' || !Number.isInteger(params.index) || region?.kind !== 'Slice' || !region.selectable || !region.length) throw new Error('Choose a verified Mach-O slice.');
+            const name = entry.name + '.' + region.name.replace(/[^a-zA-Z0-9_-]/g, '_') + '.macho';
+            const bytes = engine.read(entry.buffer, region.offset, region.length);
+            if (params.download) return { result: { name, bytes }, transfer: [bytes.buffer] };
+            const buffer = engine.upload(bytes);
+            let parsed, count;
+            try {
+                parsed = engine.inspect(buffer);
+                if (parsed.format !== 'Mach-O') throw new Error('The selected slice is no longer a Mach-O file.');
+                count = engine.diffCount(primary.buffer, buffer);
+            } catch (error) { engine.free(buffer); throw error; }
+            engine.free(comparison?.buffer);
+            comparison = { name, buffer, report: parsed };
+            differences = count;
+            invalidateDerivedState();
             return metadata();
         }
         case 'closeComparison':
@@ -254,7 +352,17 @@ async function handle(engine, action, params) {
             const entry = side === 'comparison' ? comparison : primary;
             if (!entry) throw new Error('Open the file before analyzing it.');
             if (action === 'profile') return engine.profile(entry.buffer);
-            if (action === 'symbols') return engine.symbols(entry.buffer, params);
+            if (action === 'symbols') {
+                const page = engine.symbols(entry.buffer, params);
+                if (['ELF', 'PE', 'Mach-O'].includes(page.format)) {
+                    const { layout } = nativeFile(engine, entry);
+                    if (layout.supported) for (const symbol of page.entries) {
+                        symbol.native_address = nativeSymbolAddress(layout, symbol);
+                        symbol.native_reference_address = nativeReferenceAddress(layout, symbol);
+                    }
+                }
+                return page;
+            }
             if (action === 'relocations') return engine.relocations(entry.buffer, params);
             if (action === 'dynamic') return engine.dynamic(entry.buffer, params);
             if (action === 'wasmFunctions') return engine.wasmFunctions(entry.buffer, params);
@@ -281,6 +389,117 @@ async function handle(engine, action, params) {
             const bytes = engine.read(entry.buffer, resource.data_offset, resource.data_length);
             const name = 'resource-' + resource.index + (resource.type_id === 24 ? '.xml' : '.bin');
             return { result: { name, bytes }, transfer: [bytes.buffer] };
+        }
+        case 'nativeSetArchitecture': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry || !NATIVE_ARCHITECTURES.includes(params.architecture)) throw new Error('Choose a supported raw instruction architecture.');
+            if (!nativeFile(engine, entry).layout.raw) throw new Error('Executable instruction architecture comes from its file header.');
+            entry.rawArchitecture = params.architecture;
+            nativeFiles.delete(entry.buffer);
+            nativeBatch = null;
+            return nativeFile(engine, entry).layout;
+        }
+        case 'nativeBatchState':
+        case 'nativeBatchStep':
+        case 'nativeBatchQuery':
+        case 'nativeBatchExport':
+        case 'nativeFingerprintState':
+        case 'nativeFingerprintStep':
+        case 'nativeFingerprintQuery':
+        case 'nativeFingerprintExport':
+        case 'nativeCompareLayout':
+        case 'nativeFunctionPairs':
+        case 'nativeCompare': {
+            if (!primary || !comparison) throw new Error('Open both files before comparing native code.');
+            const a = nativeFile(engine, primary);
+            const b = nativeFile(engine, comparison);
+            if (action === 'nativeCompareLayout') return { a: a.layout, b: b.layout };
+            if (!a.layout.supported || !b.layout.supported) throw new Error('Both files need supported native code mappings.');
+            if (a.layout.architecture !== b.layout.architecture) throw new Error('Native code comparison requires the same architecture in both files.');
+            a.symbols ??= nativeSymbolIndex(engine, primary.buffer, a.layout);
+            b.symbols ??= nativeSymbolIndex(engine, comparison.buffer, b.layout);
+            if (action.startsWith('nativeFingerprint') || action.startsWith('nativeBatch')) {
+                a.fingerprints ??= new NativeFingerprintCatalog(a.layout, a.symbols);
+                b.fingerprints ??= new NativeFingerprintCatalog(b.layout, b.symbols);
+                const left = a.fingerprints, right = b.fingerprints;
+                if (action === 'nativeFingerprintQuery') return fingerprintQuery(left, right, params);
+                if (action === 'nativeFingerprintExport') return { ...fingerprintExport(left, right, params.method), files: { a: primary.name, b: comparison.name } };
+                if (action === 'nativeFingerprintStep' || action === 'nativeBatchStep') {
+                    if (!left.state().done || !right.state().done) {
+                        nativeReady ??= NativeDecoder.load().catch(error => { nativeReady = null; throw error; });
+                        const decoder = await nativeReady;
+                        if (!left.state().done) await left.step(engine, decoder, primary.buffer);
+                        else if (!right.state().done) await right.step(engine, decoder, comparison.buffer);
+                    }
+                }
+                const coverage = fingerprintState(left, right);
+                if (action.startsWith('nativeFingerprint')) return coverage;
+                if (!coverage.done) {
+                    if (action === 'nativeBatchQuery' || action === 'nativeBatchExport') throw new Error('Complete the function comparison before reading its report.');
+                    return { phase: 'catalog', done: false, coverage };
+                }
+                nativeBatch ??= new NativeBatchDiff(left, right);
+                if (action === 'nativeBatchStep') nativeBatch.step();
+                if (action === 'nativeBatchQuery') return nativeBatch.query(params);
+                if (action === 'nativeBatchExport') {
+                    const format = params.format ?? 'json';
+                    if (!['json', 'csv'].includes(format)) throw new Error('Invalid batch comparison export format.');
+                    const comparisonReport = { ...nativeBatch.export(), files: { a: primary.name, b: comparison.name } };
+                    const bytes = new TextEncoder().encode(format === 'csv' ? batchDiffCsv(comparisonReport) : JSON.stringify(comparisonReport, null, 2) + '\n');
+                    return { result: { bytes, name: 'batch-function-diff.' + format }, transfer: [bytes.buffer] };
+                }
+                return { phase: 'matching', ...nativeBatch.state() };
+            }
+            if (action === 'nativeFunctionPairs') return { ...nativeFunctionPairs(a.symbols, b.symbols, params), warnings: [
+                ...a.symbols.warnings.map(value => 'A · ' + value), ...b.symbols.warnings.map(value => 'B · ' + value)
+            ] };
+            const { aAddress, bAddress, mode = 'auto' } = params;
+            if (!['auto', 'reachable', 'linear'].includes(mode)) throw new Error('Invalid comparison analysis mode.');
+            nativeReady ??= NativeDecoder.load().catch(error => { nativeReady = null; throw error; });
+            const decoder = await nativeReady;
+            const left = nativeDisassemble(engine, decoder, primary.buffer, { address: aAddress, mode, ...a });
+            const right = nativeDisassemble(engine, decoder, comparison.buffer, { address: bAddress, mode, ...b });
+            return { ...compareNativeReports(left, right, { aSymbols: a.symbols, bSymbols: b.symbols }),
+                files: { a: primary.name, b: comparison.name }, mode };
+        }
+        case 'nativeIndexValidate':
+        case 'nativeIndexState':
+        case 'nativeIndexStep':
+        case 'nativeIndexQuery':
+        case 'nativeCallGraphQuery': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry) throw new Error('Open a file before indexing executable code.');
+            const cached = nativeFile(engine, entry);
+            if (!cached.layout.supported) throw new Error('No supported executable code is available.');
+            cached.symbols ??= nativeSymbolIndex(engine, entry.buffer, cached.layout);
+            cached.index ??= new NativeCodeIndex(cached.layout, cached.symbols);
+            if (action === 'nativeIndexState') return cached.index.state();
+            if (action === 'nativeIndexQuery') return cached.index.query(params);
+            if (action === 'nativeCallGraphQuery') return cached.index.graphQuery(params);
+            nativeReady ??= NativeDecoder.load().catch(error => { nativeReady = null; throw error; });
+            if (action === 'nativeIndexValidate') return cached.index.validateCandidate(engine, await nativeReady, entry.buffer, params.address);
+            return cached.index.step(engine, await nativeReady, entry.buffer);
+        }
+        case 'debugQuery': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry || !entry.buffer.length) throw new Error('Open a file before inspecting debug information.');
+            const cached = nativeFile(engine, entry);
+            if (!cached.debug) {
+                nativeReady ??= NativeDecoder.load().catch(error => { nativeReady = null; throw error; });
+                const decoder = await nativeReady;
+                cached.debug = new DebugCatalog(decoder.debugCatalog(engine.view(entry.buffer)), engine.addressMap(entry.buffer), cached.layout);
+            }
+            return cached.debug.query(params);
+        }
+        case 'nativeLayout':
+        case 'nativeDisassemble': {
+            const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
+            if (!entry) throw new Error('Open a file before inspecting native instructions.');
+            const cached = nativeFile(engine, entry);
+            if (action === 'nativeLayout') return cached.layout;
+            nativeReady ??= NativeDecoder.load().catch(error => { nativeReady = null; throw error; });
+            cached.symbols ??= nativeSymbolIndex(engine, entry.buffer, cached.layout);
+            return nativeDisassemble(engine, await nativeReady, entry.buffer, { ...params, ...cached });
         }
         case 'addressMap': {
             const entry = side === 'comparison' ? comparison : side === 'primary' ? primary : null;
@@ -375,6 +594,39 @@ async function handle(engine, action, params) {
             const next = editPrimary(engine, hunk.a_offset, hunk.a_length, bytes);
             return { ...next, editOffset: hunk.a_offset, editLength: hunk.b_length };
         }
+        case 'patchJournal': return [...undo.map(patch => describeJournalPatch(patch, true)), ...redo.slice().reverse().map(patch => describeJournalPatch(patch, false))];
+        case 'patchExport':
+        case 'patchStage': {
+            if (!primary) throw new Error('Open file A first.');
+            const patch = [...undo, ...redo].find(item => item.revision === params.revision);
+            if (!patch) throw new Error('This edit is no longer in the journal.');
+            if (action === 'patchExport') {
+                const bytes = exportJournalPatch(patch);
+                return { result: { bytes, name: 'edit-' + patch.revision + '.blpatch' }, transfer: [bytes.buffer] };
+            }
+            stagedEdit = { patch, id: ++stagedSerial };
+            return { ...previewJournalPatch(engine.view(primary.buffer), patch), id: stagedEdit.id };
+        }
+        case 'patchImport': {
+            if (!primary || !(file instanceof File) || file.size > MAX_JOURNAL_PATCH_BYTES) throw new Error('Select a portable edit up to 5 MiB.');
+            stagedEdit = null;
+            const patch = importJournalPatch(new Uint8Array(await file.arrayBuffer()));
+            stagedEdit = { patch, id: ++stagedSerial };
+            return { ...previewJournalPatch(engine.view(primary.buffer), patch), id: stagedEdit.id };
+        }
+        case 'patchApply': {
+            if (!primary || !stagedEdit || stagedEdit.id !== params.id) throw new Error('The staged edit changed. Preview it again.');
+            const patch = stagedEdit.patch;
+            const preview = previewJournalPatch(engine.view(primary.buffer), patch);
+            if (!preview.allowed) throw new Error(preview.reason);
+            if (!patch.batch) return { ...editPrimary(engine, patch.offset, patch.before.length, patch.after), editOffset: patch.offset, editLength: patch.after.length };
+            if (nextRevision === Number.MAX_SAFE_INTEGER) throw new Error('The edit revision limit has been reached.');
+            const applied = { ...patch, previous: revision, revision: nextRevision + 1 };
+            applyBatch(engine, applied, false);
+            nextRevision++;
+            rememberPatch(applied);
+            return { ...metadata(), editOffset: patch.offset, editLength: patch.after.length };
+        }
         case 'edit':
             return editPrimary(engine, offset, params.removed, params.bytes);
         case 'undo':
@@ -384,6 +636,7 @@ async function handle(engine, action, params) {
             const patch = source.at(-1);
             if (!patch) return metadata();
             const reverse = action === 'undo';
+            verifyHistoryPatch(engine.view(primary.buffer), patch, reverse);
             if (patch.batch) applyBatch(engine, patch, reverse);
             else apply(engine, patch.offset, (reverse ? patch.after : patch.before).length, reverse ? patch.before : patch.after);
             source.pop();

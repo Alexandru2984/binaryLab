@@ -226,5 +226,5 @@ export function setupWasmCode({ rpc, getState, selectRange, reportError, element
         }
     };
     navigation();
-    return { reset, setActive, openFunction };
+    return { reset, setActive, openFunction, workspaceFunction: () => selected?.func.index ?? null };
 }

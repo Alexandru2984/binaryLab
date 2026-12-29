@@ -96,11 +96,11 @@ priv fn pe_directory(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout, i
     let rva = number(data, at, 4, true)
     let size = number(data, at + 4, 4, true)
     if rva == 0 && size == 0 { return .None }
-    let label = if index == 5 { "base relocation" } else if index == 2 { "resource" } else { "import or export" }
+    let label = if index == 5 { "base relocation" } else if index == 2 { "resource" } else if index == 3 { "exception" } else { "import or export" }
     if rva == 0 || size < minimum { symbol_warning(mut scan, "Invalid PE ${label} directory size."); return .None }
-    let resolved = if index == 5 || index == 2 { pe_rva_resolve(data, layout, rva, minimum, true) } else { pe_rva(data, layout, rva, minimum) }
+    let resolved = if index == 5 || index == 2 || index == 3 { pe_rva_resolve(data, layout, rva, minimum, true) } else { pe_rva(data, layout, rva, minimum) }
     match resolved {
-        .None => { symbol_warning(mut scan, if index == 5 || index == 2 { "A PE ${label} directory RVA has no unambiguous file backing." } else { "A PE import or export directory RVA has no file backing." }); .None }
+        .None => { symbol_warning(mut scan, if index == 5 || index == 2 || index == 3 { "A PE ${label} directory RVA has no unambiguous file backing." } else { "A PE import or export directory RVA has no file backing." }); .None }
         .Some(span) => {
             if size > span.length { symbol_warning(mut scan, "A PE ${label} directory is truncated.") }
             .Some(PeDirectory { rva: rva, size: size, offset: span.offset, length: std.num.min(size, span.length) })
@@ -164,7 +164,7 @@ priv fn pe_imports(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout) -> 
             if collect_symbol(mut scan, SymbolEntry {
                 name: name, module: module.clone(), category: 1, detail: detail,
                 value: if first == 0 { "No IAT" } else if iat_rva > 4294967295 { "Invalid IAT RVA" } else { "IAT ${hex_value(iat_rva, 8)}" },
-                record_offset: at, record_length: layout.width, target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
+                record_offset: at, record_length: layout.width, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND
             }) { return true }
         } else { false }
         if !terminated { symbol_warning(mut scan, "A PE import lookup table is unterminated or exceeds the scan limit.") }
@@ -201,7 +201,7 @@ priv fn pe_export_entry(mut scan: SymbolScan, data: [u8], layout: PeSymbolLayout
     collect_symbol(mut scan, SymbolEntry {
         name: name.clone(), module: module.clone(), category: 2, detail: detail,
         value: "RVA ${hex_value(rva, 8)}", record_offset: at, record_length: 4,
-        target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
+        target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND
     })
 }
 

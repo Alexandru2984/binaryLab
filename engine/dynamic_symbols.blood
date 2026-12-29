@@ -61,7 +61,7 @@ priv fn scan_dynamic_symbols(mut scan: SymbolScan, data: [u8], mut dynamic: ElfD
             name: name, module: ".dynsym", category: elf_symbol_category(true, raw_section, bind, visibility),
             detail: "${elf_symbol_type(kind)} · ${elf_binding(bind)} · ${label} · ${size} B",
             value: hex_value(value, dynamic.word * 2), record_offset: at, record_length: table.stride,
-            target_offset: target.offset, target_length: target.length, function_index: NOT_FOUND
+            target_offset: target.offset, target_length: target.length, declared_size: size, function_index: NOT_FOUND
         }) { return }
     }
 }

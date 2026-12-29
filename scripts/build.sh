@@ -13,6 +13,9 @@ mkdir -p "$root/dist"
     cd "$root/engine"
     blood build binarylab --target wasm32-unknown-unknown --emit cdylib --release --opt 3 -o "$root/dist/binarylab.wasm"
 )
+cargo build --manifest-path "$root/native/Cargo.toml" --locked --release --target wasm32-unknown-unknown --target-dir "$root/native/target"
+cp "$root/native/target/wasm32-unknown-unknown/release/binarylab_native.wasm" "$root/dist/native-code.wasm"
+cp "$root/native/THIRD_PARTY_LICENSES.txt" "$root/dist/native-licenses.txt"
 for asset in "$root"/web/*; do
     if [[ -f "$asset" ]]; then cp "$asset" "$root/dist/"; fi
 done
