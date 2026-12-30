@@ -62,6 +62,10 @@ priv struct MachSection {
     pub offset: u64
     pub backed: bool
     pub code: bool
+    pub section_type: u64
+    pub segment_index: u64
+    pub indirect_start: u64
+    pub stub_size: u64
 }
 
 priv struct MachImage {
@@ -124,7 +128,9 @@ priv fn mach_image(data: [u8], header: MachHeader, commands: [FileSpan], mut war
             let backed = !zero && contains_range(data, offset, size) && (header.kind == 1 || header.kind == 10 || mapped)
             if !zero && !backed { image_warning(mut warnings, "A Mach-O section has missing or inconsistent file backing.") }
             image.sections.push(MachSection { name: printable_name(data, p, 16), segment: printable_name(data, p + 16, 16), address: address,
-                size: size, offset: offset, backed: backed, code: backed && prot & 4 != 0 && flags & 0x80000400 != 0 })
+                size: size, offset: offset, backed: backed, code: backed && prot & 4 != 0 && flags & 0x80000400 != 0,
+                section_type: section_type, segment_index: image.ranges.len() - 1, indirect_start: number(data, p + 52 + 2 * word, 4, header.little),
+                stub_size: number(data, p + 56 + 2 * word, 4, header.little) })
         }
     }
     if has_entry && image.has_base && entry_offset >= text_offset && entry_offset - text_offset < text_size && entry_offset < data.len() {
@@ -132,6 +138,43 @@ priv fn mach_image(data: [u8], header: MachHeader, commands: [FileSpan], mut war
         if address_fits(image.base, delta + 1, std.u64.MAX) { image.entry = hex_value(image.base + delta, word * 2) }
     }
     image
+}
+
+priv fn mach_span_overlap(a: FileSpan, b: FileSpan) -> bool {
+    a.length > 0 && b.length > 0 && a.offset < b.offset + b.length && b.offset < a.offset + a.length
+}
+
+// Link-edit metadata must be completely backed by one __LINKEDIT segment.
+// A second segment overlapping the raw range makes the metadata ambiguous.
+priv fn mach_linkedit_region(data: [u8], ranges: [ImageRange], offset: u64, length: u64) -> bool {
+    if length == 0 || !contains_range(data, offset, length) { return false }
+    let owners: u64 = 0
+    for range in ranges {
+        if range.raw_size == 0 || !address_fits(range.raw_offset, range.raw_size, std.u64.MAX) { continue }
+        if range.raw_offset <= offset {
+            if offset - range.raw_offset >= range.raw_size { continue }
+        } else if range.raw_offset - offset >= length { continue }
+        if range.name != "__LINKEDIT" || range.raw_offset > offset || length > range.raw_size - (offset - range.raw_offset) { return false }
+        owners += 1
+    }
+    owners == 1
+}
+
+priv fn mach_dylib_names(data: [u8], header: MachHeader, commands: [FileSpan]) -> Vec<str> {
+    let result: Vec<str> = []
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        if kind != 12 && kind != 0x80000018 && kind != 0x8000001f && kind != 0x80000023 && kind != 0x20 { continue }
+        let name = ""
+        if command.length >= 24 {
+            let offset = number(data, command.offset + 8, 4, header.little)
+            if offset >= 24 && offset < command.length {
+                match symbol_name(data, command.offset + offset, command.length - offset) { .Some(value) => { name = value.text }, .None => {} }
+            }
+        }
+        result.push(name)
+    }
+    result
 }
 
 priv fn mach_command_name(kind: u64) -> str {
@@ -284,6 +327,12 @@ priv fn mach_symbols(mut scan: SymbolScan, data: [u8]) {
                 record_offset: p, record_length: stride, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND }) { return }
         }
         break
+    }
+    if header.wide && header.little && (header.kind == 2 || header.kind == 6 || header.kind == 8) && image.sections_reliable {
+        let libraries = mach_dylib_names(data, header, commands)
+        if mach_classic_imports(mut scan, data, header, commands, image, libraries) { return }
+        if mach_chained_imports(mut scan, data, header, commands, image, libraries) { return }
+        if mach_indirect_imports(mut scan, data, commands, image, libraries) { return }
     }
     mach_export_symbols(mut scan, data, header, commands, image)
 }
