@@ -52,6 +52,6 @@ export class DebugCatalog {
             total++;
         }
         return { kind, entries, total, next: from + entries.length < total ? from + entries.length : null, supported: this.report.supported,
-            limited: this.report.limited, warnings: this.report.warnings, counts: { units: this.report.units, functions: this.report.functions.length, lines: this.report.lines.length, types: this.report.types.length } };
+            limited: this.report.limited, warnings: this.report.warnings, compressedSections: this.report.compressed_sections, debugBytes: this.report.debug_bytes, counts: { units: this.report.units, functions: this.report.functions.length, lines: this.report.lines.length, types: this.report.types.length } };
     }
 }

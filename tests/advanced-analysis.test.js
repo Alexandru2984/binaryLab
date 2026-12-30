@@ -8,6 +8,8 @@ import { DebugCatalog } from '../web/debug-info.js';
 import { exportJournalPatch, importJournalPatch, previewJournalPatch } from '../web/patch-journal.js';
 import { machFixture, machUniversalFixture, dwarfFixture, arm64Words } from './fixtures.js';
 
+import { machLinkageFixture, compressedDwarfFixture } from './linkage-fixtures.js';
+
 const load = async name => (await WebAssembly.instantiate(await readFile(new URL('../dist/'+name, import.meta.url)), {})).instance;
 const engine = new BinaryEngine(await load('binarylab.wasm'));
 const decoder = new NativeDecoder(await load('native-code.wasm'));
@@ -86,4 +88,124 @@ test('DWARF truncated or hostile metadata returns bounded diagnostics', () => {
     const malformed = dwarfFixture().bytes;
     malformed.writeUInt32LE(0xffffffff,0x300);
     const report = decoder.debugCatalog(malformed); assert.equal(report.functions.length,0); assert.ok(report.warnings.length);
+});
+
+test('stripped Mach-O export tries and both compact-unwind page kinds supply names and declared bodies', () => {
+    for (const arm of [false, true]) for (const legacy of [false, true]) {
+        const fixture = machLinkageFixture(arm, legacy);
+        withFile(fixture.bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 2 });
+            assert.deepEqual(report.warnings, []);
+            assert.equal(report.entries.length, 7);
+            const byName = new Map(report.entries.map(symbol => [symbol.name, symbol]));
+            for (const symbol of report.entries) {
+                assert.ok(symbol.record_offset >= fixture.trieOffset);
+                assert.ok(symbol.record_offset + symbol.record_length <= fixture.trieOffset + fixture.trieLength);
+            }
+            assert.equal(byName.get('_helper').target_offset, 0x210);
+            assert.match(byName.get('_weak').detail, /Weak definition/);
+            assert.equal(byName.get('_reexport').module, '/usr/lib/libTest.dylib');
+            assert.match(byName.get('_reexport').detail, /Forwarder to _external/);
+            assert.equal(byName.get('_reexport').target_length, 0);
+            assert.equal(byName.get('_abs').value, '0x0000000000001234');
+            assert.equal(byName.get('_abs').target_length, 0);
+            assert.match(byName.get('_tls').detail, /Thread-local/);
+            assert.match(byName.get('_stub').detail, /Resolver 0x0000000100000210/);
+            const unwind = engine.nativeMachUnwind(buffer);
+            assert.deepEqual(unwind.warnings, []);
+            assert.deepEqual(unwind.entries.map(item => [item.target_offset, item.target_length, item.record_length, item.fragment]),
+                [[0x200, 32, 8, false], [0x220, 16, 4, false], [0x230, 16, 4, true]]);
+            const layout = nativeLayout(engine, buffer), symbols = nativeSymbolIndex(engine, buffer, layout);
+            assert.equal(symbols.functionNames.size, 4);
+            assert.equal(symbols.declaredStarts.size, 4);
+            assert.deepEqual([...symbols.extents.values()].map(item => item.length), [16, 16, 16]);
+            const page = nativeDisassemble(engine, decoder, buffer, { address: fixture.base + 0x210n, mode: 'function', layout, symbols });
+            assert.equal(page.window_size, 16); assert.equal(page.extent.source, 'Mach-O compact unwind / function starts');
+            assert.equal(page.instructions.at(-1).flow, 'return');
+            assert.throws(() => nativeDisassemble(engine, decoder, buffer, { address: fixture.base + 0x230n, mode: 'function', layout, symbols }), /No verified declared body/);
+        });
+    }
+});
+
+test('Mach-O rejects invalid export backing and cyclic trie paths while preserving independent valid terminals', () => {
+    const fixture = machLinkageFixture();
+    let bad = Buffer.from(fixture.bytes);
+    bad.writeUInt32LE(0x200, fixture.exportFields);
+    withFile(bad, buffer => {
+        const report = engine.symbols(buffer);
+        assert.equal(report.entries.length, 0); assert.match(report.warnings.join(' '), /link-edit backing/);
+    });
+    // Replace the last leaf's child count with an edge back to itself.
+    bad = Buffer.from(fixture.bytes);
+    const child = fixture.leafOffsets.at(-1), edge = fixture.trieOffset + fixture.trieLength - 1;
+    assert.ok(child < 128);
+    bad.set([1, 0x78, 0, child], edge);
+    bad.writeUInt32LE(fixture.trieLength + 3, fixture.exportFields + 4);
+    withFile(bad, buffer => {
+        const report = engine.symbols(buffer);
+        assert.equal(report.entries.length, 7); assert.match(report.warnings.join(' '), /Cyclic/);
+    });
+    bad = Buffer.from(fixture.bytes);
+    bad.writeUInt32LE(7, 16); // The declared command table is incomplete.
+    withFile(bad, buffer => {
+        const report = engine.symbols(buffer);
+        assert.equal(report.entries.length, 0); assert.match(report.warnings.join(' '), /complete segment/);
+        assert.equal(engine.nativeMachUnwind(buffer).entries.length, 0);
+    });
+    bad = Buffer.from(fixture.bytes);
+    bad[fixture.trieOffset + fixture.leafOffsets[0]] = 0xff;
+    withFile(bad, buffer => {
+        const report = engine.symbols(buffer);
+        assert.equal(report.entries.length, 6); assert.match(report.warnings.join(' '), /Truncated|Malformed/);
+    });
+});
+
+test('Mach-O invalid compact-unwind pages cannot supply partial or overlapping declared extents', () => {
+    const { bytes } = machLinkageFixture();
+    for (const [at, value, width] of [[0x390, 0xff000010, 4], [0x386, 0xffff, 2], [0x388, 12, 2]]) {
+        const bad = Buffer.from(bytes);
+        if (width === 4) bad.writeUInt32LE(value, at); else bad.writeUInt16LE(value, at);
+        withFile(bad, buffer => {
+            const report = engine.nativeMachUnwind(buffer);
+            assert.deepEqual(report.entries.map(entry => entry.target_offset), [0x200]);
+            assert.match(report.warnings.join(' '), /second-level page/);
+            assert.equal(nativeSymbolIndex(engine, buffer, nativeLayout(engine, buffer)).extents.size, 2);
+        });
+    }
+    for (const [offset, value] of [[0x338, 0x220], [0x328, 0x64]]) {
+        const bad = Buffer.from(bytes); bad.writeUInt32LE(value, offset);
+        withFile(bad, buffer => {
+            const report = engine.nativeMachUnwind(buffer);
+            assert.equal(report.entries.length, 0); assert.match(report.warnings.join(' '), /index or sentinel/);
+        });
+    }
+});
+
+test('standard ELF Zlib/Zstandard and GNU compressed DWARF preserve functions, types and lines', () => {
+    const plain = decoder.debugCatalog(dwarfFixture().bytes);
+    for (const format of ['zlib', 'gnu', 'zstd']) {
+        const report = decoder.debugCatalog(compressedDwarfFixture(format).bytes);
+        assert.deepEqual(report.warnings, []); assert.equal(report.compressed_sections, 3);
+        assert.equal(report.debug_bytes, plain.debug_bytes);
+        for (const key of ['functions', 'types', 'lines']) assert.deepEqual(report[key], plain[key]);
+    }
+});
+
+test('compressed DWARF rejects forged lengths, extra stream bytes, invalid checksums and oversized output', () => {
+    for (const format of ['zlib', 'gnu', 'zstd']) {
+        for (const fault of ['short', 'large', 'trailing', 'truncated', 'checksum']) {
+            const { bytes } = compressedDwarfFixture(format), header = 0x880, raw = 0x300;
+            const size = Number(bytes.readBigUInt64LE(header + 32));
+            if (fault === 'short' || fault === 'large') {
+                const declared = fault === 'short' ? 1n : 33n * 1024n * 1024n;
+                if (format === 'gnu') bytes.writeBigUInt64BE(declared, raw + 4); else bytes.writeBigUInt64LE(declared, raw + 8);
+            } else if (fault === 'trailing' || fault === 'truncated') {
+                bytes.writeBigUInt64LE(BigInt(size + (fault === 'trailing' ? 1 : -1)), header + 32);
+            } else bytes[raw + size - 1] ^= 0xff;
+            const report = decoder.debugCatalog(bytes);
+            assert.equal(report.functions.length, 0, `${format}: ${fault}`);
+            assert.ok(report.warnings.length, `${format}: ${fault}`);
+            if (fault === 'large') assert.ok(report.limited, format);
+        }
+    }
 });

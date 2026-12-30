@@ -45,7 +45,7 @@ export function setupDebugView({ rpc, getState, selectRange, reportError, elemen
         });
         if (!nodes.length) nodes.push(element('p', 'small-note', page.supported ? 'No matching DWARF records.' : 'No supported embedded DWARF information.'));
         $('debug-results').replaceChildren(...nodes);
-        $('debug-status').textContent = page.counts.units + ' units · ' + page.counts.functions + ' functions · ' + page.counts.lines + ' line rows · ' + page.counts.types + ' types' + (page.limited ? ' · Partial coverage' : '');
+        $('debug-status').textContent = page.counts.units + ' units · ' + page.counts.functions + ' functions · ' + page.counts.lines + ' line rows · ' + page.counts.types + ' types' + (page.compressedSections ? ' · ' + page.compressedSections + ' compressed section(s) decoded' : '') + (page.limited ? ' · Partial coverage' : '');
         $('debug-page').textContent = page.total ? (from + 1) + '–' + (from + page.entries.length) + ' / ' + page.total : '0 results';
         $('debug-warnings').replaceChildren(...page.warnings.map(value => element('p', 'small-note', value)));
     }

@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { elfFixture, elfSymbolFixture, peSymbolFixture, wasmSymbolFixture, wasmManyExportsFixture, wasmCodeFixture, elfAddressFixture, peAddressFixture, elfRelocationFixture, peRelocationFixture, elfDynamicFixture, peResourceFixture, nativeSymbolFixture, nativeCompareFixture, peRuntimeFixture, nativeFingerprintFixture, elfUnwindFixture, nativeBatchFixture, arm64ElfFixture, arm64PeFixture, arm64Words, machUniversalFixture, dwarfFixture } from './fixtures.js';
 
+import { machLinkageFixture, compressedDwarfFixture } from './linkage-fixtures.js';
+
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', svg: 'image/svg+xml' };
 const csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
@@ -1430,5 +1432,58 @@ test('browser DWARF, persistent annotations, staged edits, Mach-O universal and 
     assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
 });
 
+
+test('browser stripped Mach-O exports, declared bodies, comparisons and compressed DWARF', { timeout: 60000 }, async t => {
+    const browser = await chromium.launch({ headless: true });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.setDefaultTimeout(8000);
+    const errors = [], network = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('request', request => network.push({ method: request.method(), url: request.url() }));
+    await page.goto(url, { waitUntil: 'networkidle' });
+    const mach = machLinkageFixture(true);
+    await page.locator('#file').setInputFiles({ name: 'stripped.dylib', mimeType: 'application/octet-stream', buffer: mach.bytes });
+    await page.locator('#file-name').getByText('stripped.dylib', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.getByRole('button', { name: 'Symbols', exact: true }).click();
+    await page.locator('#symbols-category').selectOption('2');
+    await page.locator('#symbols-scan').click();
+    const helper = page.locator('#symbols-results .symbol-entry').filter({ has: page.getByText('_helper', { exact: true }) });
+    await helper.getByText(/dyld export trie/).waitFor();
+    await page.locator('#symbols-results').getByText('Forwarder to _external · dyld export trie').waitFor();
+    await helper.getByRole('button', { name: /Disassemble/ }).click();
+    await page.locator('#native-status').getByText(/Mach-O compact unwind \/ function starts · 16 B/).waitFor();
+    await page.locator('#native-mode').selectOption('function');
+    await page.locator('#native-status').getByText(/16 B \(bounded\)/).waitFor();
+    await page.locator('#comparison-file').setInputFiles({ name: 'original.dylib', mimeType: 'application/octet-stream', buffer: mach.bytes });
+    await page.locator('#comparison-name').getByText('original.dylib', { exact: true }).waitFor();
+    await page.getByRole('navigation', { name: 'Inspector panels' }).getByRole('button', { name: 'Compare', exact: true }).click();
+    await page.getByRole('button', { name: 'Code diff', exact: true }).click();
+    await page.locator('#native-fingerprints > summary').click();
+    await page.locator('#native-fingerprint-build').click();
+    await page.waitForFunction(() => document.getElementById('native-fingerprint-status').textContent === 'Catalog complete');
+    await page.locator('#native-fingerprint-method').selectOption('exact');
+    await page.waitForFunction(() => document.getElementById('native-fingerprint-query-status').textContent.startsWith('3 groups · 3 unique'));
+    await page.locator('#native-fingerprint-results').getByRole('button', { name: 'Compare 0x0000000100000210 ↔ 0x0000000100000210', exact: true }).click();
+    await page.locator('#native-diff-summary').getByText('Mach-O compact unwind / function starts · 16 B', { exact: true }).first().waitFor();
+    await page.locator('#file').setInputFiles({ name: 'compressed.elf', mimeType: 'application/octet-stream', buffer: compressedDwarfFixture('zstd').bytes });
+    await page.locator('#file-name').getByText('compressed.elf', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Structure', exact: true }).click();
+    await page.locator('#structure-side').selectOption('primary');
+    await page.getByRole('button', { name: 'Debug info', exact: true }).click();
+    await page.locator('#debug-status').getByText(/3 compressed section\(s\) decoded/).waitFor();
+    await page.locator('#debug-results').getByText('helper', { exact: true }).waitFor();
+    await page.locator('#debug-results').getByRole('button', { name: /Select 0x00000200/ }).click();
+    await page.waitForFunction(() => document.getElementById('selection-label').textContent.includes('0x00000200 · 7 B'));
+    await page.locator('#debug-kind').selectOption('types');
+    await page.locator('#debug-results').getByText('Packet', { exact: true }).waitFor();
+    await page.locator('#debug-results').getByText(/tag · \+0x00000000/).waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    assert.deepEqual(errors, []);
+    assert.ok(network.every(request => request.method === 'GET' && request.url.startsWith(url)), JSON.stringify(network));
+});
 
 test.after(async () => { if (server) await new Promise(resolve => server.close(resolve)); });

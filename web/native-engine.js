@@ -304,6 +304,32 @@ export function nativeSymbolIndex(engine, buffer, layout) {
                 if (nativeAligned(layout, value) && resolveAddress(layout, value)?.range.executable) declaredStarts.add(hexAddress(value));
             }
         } catch (error) { warnings.push('Mach-O function starts are unavailable: ' + error.message); }
+        try {
+            const report = engine.nativeMachUnwind(buffer);
+            warnings.push(...report.warnings);
+            const starts = [...declaredStarts].map(BigInt).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+            let cursor = 0;
+            for (const entry of report.entries) {
+                if (!verifiedMappedRange(layout, entry.record_va, entry.record_length, entry.record_offset, false)) {
+                    const warning = 'A Mach-O compact-unwind record has no unambiguous virtual backing.';
+                    if (!warnings.includes(warning)) warnings.push(warning);
+                    continue;
+                }
+                const begin = BigInt(entry.begin_va), end = BigInt(entry.end_va);
+                const boundaries = [begin];
+                // Adjacent functions sharing an unwind encoding can be merged
+                // in the compact-unwind table. Split at corroborating starts
+                // so a merged interval does not own all subsequent functions.
+                while (cursor < starts.length && starts[cursor] <= begin) cursor++;
+                while (cursor < starts.length && starts[cursor] < end) boundaries.push(starts[cursor++]);
+                boundaries.push(end);
+                for (let i = entry.fragment ? 1 : 0; i + 1 < boundaries.length; i++) {
+                    const address = boundaries[i];
+                    addExtent(hexAddress(address), Number(boundaries[i + 1] - address), entry.target_offset + Number(address - begin),
+                        boundaries.length > 2 ? 'Mach-O compact unwind / function starts' : 'Mach-O compact unwind range');
+                }
+            }
+        } catch (error) { warnings.push('Mach-O compact unwind ranges are unavailable: ' + error.message); }
     }
     if (layout.format === 'ELF') {
         try {
