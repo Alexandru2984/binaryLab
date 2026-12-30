@@ -212,7 +212,7 @@ function mappedSymbol(layout, symbol) {
     } else return null;
     if (value > MAX_ADDRESS) return null;
     const match = resolveAddress(layout, value);
-    return match?.offset === symbol.target_offset ? { address: hexAddress(value), executable: match.range.executable } : null;
+    return match?.offset === symbol.target_offset && (layout.format !== 'Mach-O' || symbol.target_length <= match.remaining) ? { address: hexAddress(value), executable: match.range.executable } : null;
 }
 
 export function nativeReferenceAddress(layout, symbol) {
@@ -221,7 +221,8 @@ export function nativeReferenceAddress(layout, symbol) {
 
 export function nativeSymbolAddress(layout, symbol) {
     const mapped = mappedSymbol(layout, symbol);
-    if (!mapped?.executable || !nativeAligned(layout, BigInt(mapped.address)) || symbol.category === 1 || symbol.detail.includes('Forwarder to')) return null;
+    if (!mapped?.executable || !nativeAligned(layout, BigInt(mapped.address)) || symbol.detail.includes('Forwarder to')) return null;
+    if (symbol.category === 1 && !(layout.format === 'Mach-O' && symbol.detail.startsWith('Code · Import stub'))) return null;
     if (layout.format === 'ELF' && !/^(?:FUNC|IFUNC|NOTYPE) ·/.test(symbol.detail)) return null;
     if (layout.format === 'Mach-O' && !symbol.detail.startsWith('Code ·')) return null;
     return mapped.address;
@@ -278,8 +279,9 @@ export function nativeSymbolIndex(engine, buffer, layout) {
         for (const symbol of page.entries) {
             const mapped = mappedSymbol(layout, symbol);
             if (!mapped) continue;
-            const imported = layout.format === 'PE' && symbol.category === 1;
-            const name = imported && symbol.module ? symbol.module + '!' + symbol.name : symbol.name;
+            const imported = symbol.category === 1 && (layout.format === 'PE' || (layout.format === 'Mach-O' && symbol.detail.startsWith('Pointer slot ·') && !mapped.executable));
+            const stub = layout.format === 'Mach-O' && symbol.category === 1 && symbol.detail.startsWith('Code · Import stub');
+            const name = (imported || stub) && symbol.module ? symbol.module + '!' + symbol.name : symbol.name;
             add(mapped.address, name);
             if (nativeSymbolAddress(layout, symbol)) {
                 functions.add(mapped.address);

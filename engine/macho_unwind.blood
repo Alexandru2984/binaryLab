@@ -35,10 +35,6 @@ priv fn mach_unwind_array(size: u64, start: u64, count: u64, stride: u64) -> boo
     count == 0 || (start >= 28 && start <= size && count <= (size - start) / stride)
 }
 
-priv fn mach_unwind_overlap(a: FileSpan, b: FileSpan) -> bool {
-    a.length > 0 && b.length > 0 && a.offset < b.offset + b.length && b.offset < a.offset + a.length
-}
-
 priv fn mach_unwind_page(data: [u8], page: FileSpan, begin: u64, end: u64, common: FileSpan, little: bool) -> Option<Vec<MachUnwindEntry>> {
     if page.length < 8 { return .None }
     let at = page.offset
@@ -57,7 +53,7 @@ priv fn mach_unwind_page(data: [u8], page: FileSpan, begin: u64, end: u64, commo
         if local_count > 0 {
             if local_offset < header || local_offset > page.length || local_count > (page.length - local_offset) / 4 { return .None }
             locals = FileSpan { offset: at + local_offset, length: local_count * 4 }
-            if mach_unwind_overlap(locals, FileSpan { offset: at + entry, length: count * stride }) { return .None }
+            if mach_span_overlap(locals, FileSpan { offset: at + entry, length: count * stride }) { return .None }
         }
     }
     let records: Vec<MachUnwindEntry> = []
@@ -143,7 +139,7 @@ priv fn mach_unwind(data: [u8]) -> MachUnwindReport {
     let common = FileSpan { offset: at + if common_count > 0 { common_offset } else { 0u64 }, length: common_count * 4 }
     let personalities = FileSpan { offset: at + if personality_count > 0 { personality_offset } else { 0u64 }, length: personality_count * 4 }
     let index = FileSpan { offset: at + index_offset, length: index_count * 12 }
-    if mach_unwind_overlap(common, personalities) || mach_unwind_overlap(common, index) || mach_unwind_overlap(personalities, index) {
+    if mach_span_overlap(common, personalities) || mach_span_overlap(common, index) || mach_span_overlap(personalities, index) {
         image_warning(mut report.warnings, "Overlapping Mach-O compact-unwind arrays.")
         return report
     }

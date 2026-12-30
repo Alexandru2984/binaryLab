@@ -1,0 +1,190 @@
+namespace binarylab
+
+priv const MACH_CHAIN_PAGES: u64 = 16384
+
+priv struct MachChainedImport {
+    pub name: str
+    pub module: str
+    pub ordinal: i64
+    pub weak: bool
+    pub addend: i64
+    pub record: FileSpan
+}
+
+priv fn mach_signed(value: u64, bits: u64) -> i64 {
+    if bits == 64 { return value.to_i64() }
+    if value & (1u64 << (bits - 1)) == 0 { value.to_i64() } else { (value | (std.u64.MAX << bits)).to_i64() }
+}
+
+priv fn mach_chain_import_table(data: [u8], table: FileSpan, count: u64, format: u64, strings: FileSpan, libraries: [str]) -> Option<Vec<MachChainedImport>> {
+    let records: Vec<MachChainedImport> = []
+    let width = if format == 1 { 4u64 } else if format == 2 { 8u64 } else { 16u64 }
+    for i in 0..count {
+        let at = table.offset + i * width
+        let word = number(data, at, if format == 3 { 8u64 } else { 4u64 }, true)
+        let ordinal_bits = if format == 3 { 16u64 } else { 8u64 }
+        let mask = (1u64 << ordinal_bits) - 1
+        let encoded = word & mask
+        let ordinal = if encoded > mask - 15 { encoded.to_i64() - (mask + 1).to_i64() } else { encoded.to_i64() }
+        let module = match mach_library(libraries, ordinal) { .Some(value) => value, .None => return .None }
+        if format == 3 && (word >> 17) & 32767 != 0 { return .None }
+        let name_offset = word >> (if format == 3 { 32u64 } else { 9u64 })
+        if name_offset >= strings.length { return .None }
+        let name = match mach_import_name(data, strings.offset + name_offset, strings.offset + strings.length) { .Some(value) => value, .None => return .None }
+        let addend = if format == 1 { 0i64 } else if format == 2 { mach_signed(number(data, at + 4, 4, true), 32) } else { mach_signed(number(data, at + 8, 8, true), 64) }
+        records.push(MachChainedImport { name: name.text, module: module, ordinal: ordinal, weak: word & (1u64 << ordinal_bits) != 0, addend: addend, record: FileSpan { offset: at, length: width } })
+    }
+    .Some(records)
+}
+
+// The chains encode both rebase and bind pointers. Walk both kinds to find
+// all imports, but expose a target only for a valid bind ordinal and backing.
+priv fn mach_chain_page(data: [u8], image: MachImage, imports: [MachChainedImport], segment: u64, page_delta: u64, page_size: u64, format: u64,
+    starts: [u64], mut steps: u64) -> Option<Vec<SymbolEntry>> {
+    let entries: Vec<SymbolEntry> = []
+    let arm = format == 1 || format == 9 || format == 12
+    let stride = if arm { 8u64 } else { 4u64 }
+    let previous_end: u64 = 0
+    for start in starts {
+        if start < previous_end || start % stride != 0 { return .None }
+        let offset = start
+        while true {
+            if steps >= MACH_BIND_STEPS || offset > page_size || 8 > page_size - offset { return .None }
+            steps += 1
+            let mapped = match mach_binding_location(data, image, segment, page_delta + offset, 8) { .Some(value) => value, .None => return .None }
+            let word = number(data, mapped.offset, 8, true)
+            let bind = if arm { (word >> 62) & 1 != 0 } else { word >> 63 != 0 }
+            let next = if arm { (word >> 51) & 2047 } else { (word >> 51) & 4095 }
+            if bind {
+                let bits = if arm && format != 12 { 16u64 } else { 24u64 }
+                let ordinal = word & ((1u64 << bits) - 1)
+                let reserved = if arm { (word >> bits) & ((1u64 << (32 - bits)) - 1) } else { (word >> 32) & 524287 }
+                if reserved != 0 || ordinal >= imports.len() || entries.len() >= MACH_BIND_RECORDS { return .None }
+                let import = imports[ordinal]
+                let auth = arm && word >> 63 != 0
+                let pointer_addend = if auth { 0i64 } else if arm { mach_signed((word >> 32) & 524287, 19) } else { ((word >> 24) & 255).to_i64() }
+                let detail = "Pointer slot · dyld chained fixup · Import addend ${import.addend} · Pointer addend ${pointer_addend}${if import.weak { " · Weak import" } else { "" }}${if auth { " · Authenticated pointer encoding" } else { "" }}"
+                let slot = FileSpan { offset: mapped.offset, length: 8 }
+                entries.push(mach_import_entry(import.name, import.module, detail, mapped.va, slot, slot))
+            } else if !arm && (word >> 44) & 127 != 0 { return .None }
+            previous_end = offset + 8
+            if next == 0 { break }
+            let advance = next * stride
+            if advance < 8 || advance > page_size - offset { return .None }
+            offset += advance
+        }
+    }
+    .Some(entries)
+}
+
+// Page-start entries can also index an overflow list containing multiple
+// non-overlapping chains. The high bit marks the final list entry.
+priv fn mach_chain_starts(data: [u8], table: FileSpan, count: u64, page: u64) -> Option<Vec<u64>> {
+    let starts: Vec<u64> = []
+    let start = number(data, table.offset + page * 2, 2, true)
+    if start == 65535 { return .Some(starts) }
+    if start & 32768 == 0 { starts.push(start); return .Some(starts) }
+    let index = start & 32767
+    if index < count { return .None }
+    while index < table.length / 2 && starts.len() < 2048 {
+        let value = number(data, table.offset + index * 2, 2, true)
+        starts.push(value & 32767)
+        index += 1
+        if value & 32768 != 0 { return .Some(starts) }
+    }
+    .None
+}
+
+priv fn mach_chain_segments(mut scan: SymbolScan, data: [u8], header: MachHeader, image: MachImage, imports: [MachChainedImport], starts: FileSpan) -> bool {
+    if starts.length < 4 { symbol_warning(mut scan, "Truncated Mach-O chained-fixup segment index."); return false }
+    let count = number(data, starts.offset, 4, true)
+    if count != image.ranges.len() || count > (starts.length - 4) / 4 { symbol_warning(mut scan, "Invalid Mach-O chained-fixup segment count."); return false }
+    let index_end = 4 + count * 4
+    let spans: Vec<FileSpan> = []
+    // Validate all segment-info envelopes and reject aliasing before decoding.
+    for i in 0..count {
+        let relative = number(data, starts.offset + 4 + i * 4, 4, true)
+        if relative == 0 { spans.push(empty_span()); continue }
+        if relative < index_end || relative > starts.length || 22 > starts.length - relative {
+            symbol_warning(mut scan, "Invalid Mach-O chained-fixup segment offset."); return false
+        }
+        let size = number(data, starts.offset + relative, 4, true)
+        if size < 22 || size > starts.length - relative || (size - 22) % 2 != 0 { symbol_warning(mut scan, "Invalid Mach-O chained-fixup segment size."); return false }
+        let span = FileSpan { offset: starts.offset + relative, length: size }
+        for other in spans { if mach_span_overlap(span, other) { symbol_warning(mut scan, "Overlapping Mach-O chained-fixup segment records."); return false } }
+        spans.push(span)
+    }
+    let steps: u64 = 0
+    let pages: u64 = 0
+    let binds: u64 = 0
+    for segment in 0..spans.len() {
+        let info = spans[segment]
+        if info.length == 0 { continue }
+        let at = info.offset
+        let page_size = number(data, at + 4, 2, true)
+        let format = number(data, at + 6, 2, true)
+        let arm = format == 1 || format == 9 || format == 12
+        if format != 2 && format != 6 && (!arm || header.machine != 0x0100000c) { symbol_warning(mut scan, "Unsupported Mach-O chained-fixup pointer format; import declarations remain available."); continue }
+        let segment_offset = number(data, at + 8, 8, true)
+        let page_count = number(data, at + 20, 2, true)
+        let range = image.ranges[segment]
+        if (page_size != 4096 && page_size != 16384) || range.va < image.base || segment_offset != range.va - image.base ||
+            page_count > (info.length - 22) / 2 || (page_count > 0 && (page_count - 1) * page_size >= range.memory_size) {
+            symbol_warning(mut scan, "Invalid Mach-O chained-fixup page table or segment mapping."); continue
+        }
+        if page_count > MACH_CHAIN_PAGES - pages { symbol_warning(mut scan, "Mach-O chained-fixup page limit reached."); break }
+        pages += page_count
+        let table = FileSpan { offset: at + 22, length: info.length - 22 }
+        for page in 0..page_count {
+            if steps >= MACH_BIND_STEPS || binds >= MACH_BIND_RECORDS { symbol_warning(mut scan, "Mach-O chained-fixup traversal limit reached."); return false }
+            let chain_starts = match mach_chain_starts(data, table, page_count, page) { .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid Mach-O chained-fixup page starts."); continue } }
+            let records = match mach_chain_page(data, image, imports, segment, page * page_size, page_size, format, chain_starts, mut steps) {
+                .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid or oversized Mach-O fixup chain page was skipped."); continue }
+            }
+            if records.len() > MACH_BIND_RECORDS - binds { symbol_warning(mut scan, "Mach-O chained-fixup binding limit reached."); return false }
+            binds += records.len()
+            for record in records { if collect_symbol(mut scan, record.clone()) { return true } }
+        }
+    }
+    false
+}
+
+priv fn mach_chained_imports(mut scan: SymbolScan, data: [u8], header: MachHeader, commands: [FileSpan], image: MachImage, libraries: [str]) -> bool {
+    let found = empty_span()
+    for command in commands {
+        if number(data, command.offset, 4, true) != 0x80000034 { continue }
+        if command.length < 16 || found.length != 0 { symbol_warning(mut scan, "Invalid or conflicting Mach-O chained-fixup command."); return false }
+        let span = FileSpan { offset: number(data, command.offset + 8, 4, true), length: number(data, command.offset + 12, 4, true) }
+        if span.length < 28 || span.length > MACH_BIND_BYTES || !mach_linkedit_region(data, image.ranges, span.offset, span.length) {
+            symbol_warning(mut scan, "Invalid or oversized Mach-O chained-fixup backing."); return false
+        }
+        found = span
+    }
+    if found.length == 0 { return false }
+    let at = found.offset
+    let starts = number(data, at + 4, 4, true)
+    let imports = number(data, at + 8, 4, true)
+    let strings = number(data, at + 12, 4, true)
+    let count = number(data, at + 16, 4, true)
+    let format = number(data, at + 20, 4, true)
+    let width = if format == 1 { 4u64 } else if format == 2 { 8u64 } else { 16u64 }
+    if number(data, at, 4, true) != 0 || number(data, at + 24, 4, true) != 0 || format < 1 || format > 3 {
+        symbol_warning(mut scan, "Unsupported Mach-O chained-fixup header, import format or symbol compression."); return false
+    }
+    if starts < 28 || imports < starts || strings < imports || strings > found.length || count > MACH_BIND_RECORDS || count > (strings - imports) / width {
+        symbol_warning(mut scan, "Invalid or oversized Mach-O chained-fixup import tables."); return false
+    }
+    let records = match mach_chain_import_table(data, FileSpan { offset: at + imports, length: count * width }, count, format,
+        FileSpan { offset: at + strings, length: found.length - strings }, libraries) {
+        .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid Mach-O chained-fixup import record."); return false }
+    }
+    if !image.has_base { symbol_warning(mut scan, "Mach-O chained fixups have no image base.") }
+    else if mach_chain_segments(mut scan, data, header, image, records, FileSpan { offset: at + starts, length: imports - starts }) { return true }
+    for record in records {
+        let entry = SymbolEntry { name: record.name.clone(), module: record.module.clone(), category: 1,
+            detail: "Chained import declaration · Addend ${record.addend}${if record.weak { " · Weak import" } else { "" }}", value: "Ordinal ${record.ordinal}",
+            record_offset: record.record.offset, record_length: record.record.length, target_offset: 0, target_length: 0, declared_size: 0, function_index: NOT_FOUND }
+        if collect_symbol(mut scan, move entry) { return true }
+    }
+    false
+}

@@ -5,22 +5,6 @@ priv const MACH_TRIE_NODES: u64 = 32768
 priv const MACH_TRIE_EDGES: u64 = 131072
 priv const MACH_TRIE_DEPTH: u64 = 128
 
-// Link-edit metadata must be completely backed by one __LINKEDIT segment.
-// A second segment overlapping the raw range makes the metadata ambiguous.
-priv fn mach_linkedit_region(data: [u8], ranges: [ImageRange], offset: u64, length: u64) -> bool {
-    if length == 0 || !contains_range(data, offset, length) { return false }
-    let owners: u64 = 0
-    for range in ranges {
-        if range.raw_size == 0 || !address_fits(range.raw_offset, range.raw_size, std.u64.MAX) { continue }
-        if range.raw_offset <= offset {
-            if offset - range.raw_offset >= range.raw_size { continue }
-        } else if range.raw_offset - offset >= length { continue }
-        if range.name != "__LINKEDIT" || range.raw_offset > offset || length > range.raw_size - (offset - range.raw_offset) { return false }
-        owners += 1
-    }
-    owners == 1
-}
-
 priv fn mach_export_span(data: [u8], header: MachHeader, commands: [FileSpan], ranges: [ImageRange], mut warnings: Vec<str>) -> Option<FileSpan> {
     let found = empty_span()
     for command in commands {
@@ -43,23 +27,6 @@ priv fn mach_export_span(data: [u8], header: MachHeader, commands: [FileSpan], r
         found = FileSpan { offset: offset, length: length }
     }
     if found.length == 0 { .None } else { .Some(found) }
-}
-
-priv fn mach_dylib_names(data: [u8], header: MachHeader, commands: [FileSpan]) -> Vec<str> {
-    let result: Vec<str> = []
-    for command in commands {
-        let kind = number(data, command.offset, 4, header.little)
-        if kind != 12 && kind != 0x80000018 && kind != 0x8000001f && kind != 0x80000023 && kind != 0x20 { continue }
-        let name = ""
-        if command.length >= 24 {
-            let offset = number(data, command.offset + 8, 4, header.little)
-            if offset >= 24 && offset < command.length {
-                match symbol_name(data, command.offset + offset, command.length - offset) { .Some(value) => { name = value.text }, .None => {} }
-            }
-        }
-        result.push(name)
-    }
-    result
 }
 
 priv struct MachExportTarget {

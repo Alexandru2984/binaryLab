@@ -8,7 +8,7 @@ import { DebugCatalog } from '../web/debug-info.js';
 import { exportJournalPatch, importJournalPatch, previewJournalPatch } from '../web/patch-journal.js';
 import { machFixture, machUniversalFixture, dwarfFixture, arm64Words } from './fixtures.js';
 
-import { machLinkageFixture, compressedDwarfFixture } from './linkage-fixtures.js';
+import { machLinkageFixture, compressedDwarfFixture, machImportFixture } from './linkage-fixtures.js';
 
 const load = async name => (await WebAssembly.instantiate(await readFile(new URL('../dist/'+name, import.meta.url)), {})).instance;
 const engine = new BinaryEngine(await load('binarylab.wasm'));
@@ -208,4 +208,151 @@ test('compressed DWARF rejects forged lengths, extra stream bytes, invalid check
             if (fault === 'large') assert.ok(report.limited, format);
         }
     }
+});
+
+test('Mach-O classic binding streams map repeated, lazy and weak imports with exact record bytes', () => {
+    for (const arm of [false, true]) {
+        const fixture = machImportFixture({ arm, indirect: false });
+        withFile(fixture.bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            assert.deepEqual(report.warnings, []);
+            const slots = report.entries.filter(entry => entry.target_length);
+            assert.deepEqual(slots.map(entry => entry.target_offset), [0x1000, 0x1010, 0x1018, 0x1020, 0x1028, 0x1030, 0x1038, 0x1040]);
+            assert.match(slots[0].detail, /dyld bind · Addend -2/);
+            assert.equal(slots[0].module, '/usr/lib/libTest.dylib');
+            assert.equal(slots[3].module, 'Flat lookup'); assert.match(slots[3].detail, /Weak import/);
+            assert.equal(slots[3].record_offset, slots[4].record_offset); assert.equal(slots[3].record_length, 3);
+            assert.equal(fixture.bytes[slots[3].record_offset], 0xc0);
+            assert.equal(slots[5].module, 'Weak lookup'); assert.match(slots[5].detail, /weak bind/);
+            assert.equal(slots[7].module, 'Main executable'); assert.match(slots[7].detail, /lazy bind · Addend 0/);
+            assert.ok(slots.every(entry => entry.target_length === 8));
+            const query = engine.symbols(buffer, { category: 1, query: 'Flat lookup' });
+            assert.equal(query.entries.length, 2);
+        });
+    }
+});
+
+test('Mach-O chained fixups recover imports after nlist removal across 64-bit pointer and import formats', () => {
+    for (const pointerFormat of [2, 6, 1, 9, 12]) for (const importFormat of [1, 2, 3]) {
+        const arm = [1, 9, 12].includes(pointerFormat);
+        const fixture = machImportFixture({ arm, chained: true, pointerFormat, importFormat, indirect: false, multi: true });
+        fixture.bytes.writeUInt32LE(0, fixture.sym + 12);
+        withFile(fixture.bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            assert.deepEqual(report.warnings, []);
+            const slots = report.entries.filter(entry => entry.target_length);
+            assert.deepEqual(slots.map(entry => entry.target_offset), [0x1000, 0x1010, 0x1020]);
+            assert.equal(slots[0].name, '_external'); assert.equal(slots[1].name, '_weak');
+            assert.equal(slots[1].module, 'Flat lookup'); assert.match(slots[1].detail, /Weak import/);
+            assert.match(slots[1].detail, new RegExp(`Import addend ${importFormat === 1 ? 0 : importFormat === 2 ? -7 : 7}`));
+            if (arm) assert.match(slots[1].detail, /Authenticated pointer encoding/);
+            else assert.match(slots[1].detail, /Pointer addend 3/);
+            assert.ok(slots.every(entry => entry.record_offset === entry.target_offset && entry.record_length === 8));
+            const declarations = report.entries.filter(entry => entry.detail.startsWith('Chained import declaration'));
+            assert.equal(declarations.length, 2); assert.equal(declarations[0].record_offset, fixture.importTable);
+            assert.equal(declarations[1].record_length, [0, 4, 8, 16][importFormat]);
+            const symbols = nativeSymbolIndex(engine, buffer, nativeLayout(engine, buffer));
+            assert.equal(symbols.slots.size, 3); assert.equal(symbols.functionNames.size, 0);
+        });
+    }
+});
+
+test('Mach-O imported stubs and pointer slots annotate direct and indirect references and the executable call graph', () => {
+    for (const arm of [false, true]) for (const chained of [false, true]) {
+        const fixture = machImportFixture({ arm, chained });
+        withFile(fixture.bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            const stub = report.entries.find(entry => entry.detail.startsWith('Code · Import stub'));
+            assert.equal(stub.target_offset, 0x440); assert.equal(stub.target_length, arm ? 12 : 6);
+            assert.equal(stub.record_offset, 0x2200);
+            const layout = nativeLayout(engine, buffer), symbols = nativeSymbolIndex(engine, buffer, layout);
+            const name = '/usr/lib/libTest.dylib!_external';
+            assert.deepEqual(symbols.names.get('0x0000000100001000'), [name]);
+            assert.deepEqual(symbols.functionNames.get(stub.value), [name]);
+            assert.equal(symbols.slots.has(stub.value), false);
+            const page = nativeDisassemble(engine, decoder, buffer, { address: fixture.base + 0x400n, layout, symbols, mode: 'reachable' });
+            const refs = page.instructions.flatMap(instruction => instruction.references);
+            assert.ok(refs.some(ref => ref.kind === 'call' && ref.address === stub.value && ref.symbols?.includes(name)));
+            assert.ok(refs.some(ref => ref.address === '0x0000000100001000' && ref.symbols?.includes(name) && !ref.target_executable));
+            const index = new NativeCodeIndex(layout, symbols);
+            while (!index.state().done) index.step(engine, decoder, buffer);
+            assert.ok(index.query({ query: name }).entries.length >= 2);
+            const { graph } = index.graphQuery({ query: stub.value, direction: 'incoming' });
+            assert.ok(graph.edges.some(edge => edge.kind === 'call' && edge.to === graph.root));
+            assert.ok(graph.nodes.some(node => node.names?.includes(name)));
+        });
+    }
+});
+
+test('Mach-O binding streams and chained pages reject malformed operations, indices and overlapping backing', () => {
+    const classic = machImportFixture({ indirect: false });
+    for (const edit of [
+        bytes => bytes.writeUInt32LE(0x400, classic.binding + 16),
+        bytes => { bytes[0x2000] = 0xd0; },
+        bytes => { bytes[0x2000] = 0x1f; },
+        bytes => bytes.writeUInt32LE(1, classic.binding + 20),
+    ]) {
+        const bytes = Buffer.from(classic.bytes); edit(bytes);
+        withFile(bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            assert.ok(report.warnings.length);
+            assert.equal(report.entries.filter(entry => entry.detail.includes('dyld bind ·')).length, 0);
+            assert.equal(report.entries.filter(entry => entry.detail.includes('lazy bind')).length, 2);
+        });
+    }
+    const chain = machImportFixture({ chained: true, indirect: false, multi: true });
+    for (const edit of [
+        bytes => bytes.writeBigUInt64LE((1n << 63n) | (1n << 51n), 0x1000), // overlapping pointer words
+        bytes => bytes.writeBigUInt64LE((1n << 63n) | (1024n << 51n), 0x1000), // next crosses page
+        bytes => bytes.writeBigUInt64LE((1n << 63n) | 999n, 0x1010), // invalid import ordinal after a valid bind
+        bytes => bytes.writeUInt16LE(0x8000, chain.info + 22), // overflow list points into page starts
+        bytes => bytes.writeUInt16LE(0x8004, chain.info + 26), // overlapping second chain
+        bytes => bytes.writeBigUInt64LE(0x1008n, chain.info + 8), // wrong segment offset
+        bytes => bytes.writeUInt16LE(99, chain.info + 6), // unsupported pointer format
+    ]) {
+        const bytes = Buffer.from(chain.bytes); edit(bytes);
+        withFile(bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            assert.ok(report.warnings.length);
+            assert.equal(report.entries.filter(entry => entry.target_length).length, 0);
+            assert.equal(report.entries.filter(entry => entry.detail.startsWith('Chained import declaration')).length, 2);
+        });
+    }
+    const bytes = Buffer.from(chain.bytes); bytes.writeUInt32LE(0xffffffff, chain.importTable);
+    withFile(bytes, buffer => {
+        const report = engine.symbols(buffer, { category: 1 });
+        assert.match(report.warnings.join(' '), /Invalid Mach-O chained-fixup import record/);
+        assert.equal(report.entries.filter(entry => entry.target_length).length, 0);
+    });
+});
+
+test('Mach-O indirect symbol-table records with invalid indices or aliasing cannot create named code stubs', () => {
+    const fixture = machImportFixture();
+    for (const edit of [
+        bytes => bytes.writeUInt32LE(99, 0x2200),
+        bytes => bytes.writeUInt32LE(0x400, fixture.dysym + 56),
+        bytes => bytes.writeUInt32LE(0, 32 + 72 + 80 + 72), // zero stub stride
+    ]) {
+        const bytes = Buffer.from(fixture.bytes); edit(bytes);
+        withFile(bytes, buffer => {
+            const report = engine.symbols(buffer, { category: 1 });
+            assert.ok(report.warnings.length);
+            assert.ok(!report.entries.some(entry => entry.detail.startsWith('Code · Import stub')));
+        });
+    }
+});
+
+test('Mach-O binding pagination preserves repeated symbol locations and filters across pages', () => {
+    const fixture = machImportFixture({ indirect: false });
+    const stream = Buffer.concat([Buffer.of(0x11, 0x40), Buffer.from('_repeat\0'), Buffer.of(0x51, 0x71, 0, 0xc0, 80, 0, 0)]);
+    fixture.bytes.set(stream, 0x2000);
+    fixture.bytes.writeUInt32LE(stream.length, fixture.binding + 20);
+    withFile(fixture.bytes, buffer => {
+        const first = engine.symbols(buffer, { category: 1, query: '_repeat' });
+        assert.equal(first.entries.length, 64);
+        assert.ok(first.next < 0xffffffff);
+        const second = engine.symbols(buffer, { category: 1, query: '_repeat', from: first.next });
+        assert.equal(second.entries.length, 16); assert.equal(second.next, 0xffffffff);
+        assert.deepEqual([...first.entries, ...second.entries].map(entry => entry.target_offset), Array.from({ length: 80 }, (_, i) => 0x1000 + i * 8));
+    });
 });

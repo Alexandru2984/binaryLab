@@ -1,0 +1,70 @@
+namespace binarylab
+
+priv fn mach_indirect_imports(mut scan: SymbolScan, data: [u8], commands: [FileSpan], image: MachImage, libraries: [str]) -> bool {
+    let symtab = empty_span()
+    let dysymtab = empty_span()
+    for command in commands {
+        let kind = number(data, command.offset, 4, true)
+        if kind == 2 {
+            if symtab.length != 0 || command.length < 24 { symbol_warning(mut scan, "Invalid or ambiguous Mach-O symbol-table declaration for indirect symbols."); return false }
+            symtab = command
+        } else if kind == 11 {
+            if dysymtab.length != 0 || command.length < 80 { symbol_warning(mut scan, "Invalid or ambiguous Mach-O dynamic symbol-table declaration."); return false }
+            dysymtab = command
+        }
+    }
+    if symtab.length == 0 || dysymtab.length == 0 { return false }
+    let count = number(data, dysymtab.offset + 60, 4, true)
+    let indirect = FileSpan { offset: number(data, dysymtab.offset + 56, 4, true), length: count * 4 }
+    if count == 0 { return false }
+    let symbol_count = number(data, symtab.offset + 12, 4, true)
+    let symbols = FileSpan { offset: number(data, symtab.offset + 8, 4, true), length: symbol_count * 16 }
+    let strings = FileSpan { offset: number(data, symtab.offset + 16, 4, true), length: number(data, symtab.offset + 20, 4, true) }
+    if symbol_count == 0 || !mach_linkedit_region(data, image.ranges, symbols.offset, symbols.length) || !mach_linkedit_region(data, image.ranges, strings.offset, strings.length) ||
+        !mach_linkedit_region(data, image.ranges, indirect.offset, indirect.length) || mach_span_overlap(symbols, strings) || mach_span_overlap(symbols, indirect) || mach_span_overlap(strings, indirect) {
+        symbol_warning(mut scan, "Invalid or unavailable Mach-O indirect symbol-table backing."); return false
+    }
+    let scanned: u64 = 0
+    let used: Vec<FileSpan> = []
+    let two_level = number(data, 24, 4, true) & 128 != 0
+    for section in image.sections {
+        let stub = section.section_type == 8
+        if !stub && section.section_type != 6 && section.section_type != 7 && section.section_type != 16 && section.section_type != 20 { continue }
+        if section.size == 0 { continue }
+        let stride = if stub { section.stub_size } else { 8u64 }
+        if !section.backed || section.code != stub || stride == 0 || stride > 256 || section.size % stride != 0 || section.indirect_start > count || section.size / stride > count - section.indirect_start {
+            symbol_warning(mut scan, "Invalid Mach-O indirect symbol section was skipped."); continue
+        }
+        let length = section.size / stride
+        let indices = FileSpan { offset: section.indirect_start, length: length }
+        let overlap = false
+        for other in used { if mach_span_overlap(indices, other) { overlap = true } }
+        if overlap { symbol_warning(mut scan, "Overlapping Mach-O indirect symbol section indices were skipped."); continue }
+        used.push(indices)
+        if length > MACH_BIND_RECORDS - scanned { symbol_warning(mut scan, "Mach-O indirect symbol scan limit reached."); break }
+        scanned += length
+        for i in 0..length {
+            let at = indirect.offset + (section.indirect_start + i) * 4
+            let index = number(data, at, 4, true)
+            if index & 0xc0000000 != 0 { continue }
+            if index >= symbol_count { symbol_warning(mut scan, "Invalid Mach-O indirect symbol index was skipped."); continue }
+            let symbol = symbols.offset + index * 16
+            let flags = data[symbol + 4]
+            if flags & 0xe0 != 0 || flags & 1 == 0 || (flags & 14 != 0 && flags & 14 != 12) { continue }
+            let name_offset = number(data, symbol, 4, true)
+            if name_offset >= strings.length { symbol_warning(mut scan, "Invalid Mach-O indirect symbol name offset."); continue }
+            let name = match mach_import_name(data, strings.offset + name_offset, strings.offset + strings.length) { .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid Mach-O indirect symbol name."); continue } }
+            let desc = number(data, symbol + 6, 2, true)
+            let encoded = desc >> 8
+            let ordinal = if !two_level { -2i64 } else if encoded == 255 { -1i64 } else if encoded == 254 { -2i64 } else { encoded.to_i64() }
+            let module = match mach_library(libraries, ordinal) { .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid Mach-O indirect symbol library ordinal."); continue } }
+            let address = section.address + i * stride
+            let range = image.ranges[section.segment_index]
+            let mapped = match mach_binding_location(data, image, section.segment_index, address - range.va, stride) { .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid Mach-O indirect symbol target backing."); continue } }
+            if mapped.offset != section.offset + i * stride || (stub && !mapped.executable) { continue }
+            let detail = "${if stub { "Code · Import stub" } else { "Pointer slot" }} · Indirect symbol table${if desc & 64 != 0 { " · Weak import" } else { "" }}"
+            if collect_symbol(mut scan, mach_import_entry(name.text, module, detail, address, FileSpan { offset: at, length: 4 }, FileSpan { offset: mapped.offset, length: stride })) { return true }
+        }
+    }
+    false
+}

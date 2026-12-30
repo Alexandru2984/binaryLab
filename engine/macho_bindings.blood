@@ -1,0 +1,172 @@
+namespace binarylab
+
+priv const MACH_BIND_BYTES: u64 = 16777216
+priv const MACH_BIND_RECORDS: u64 = 32768
+priv const MACH_BIND_STEPS: u64 = 131072
+
+priv fn mach_library(libraries: [str], ordinal: i64) -> Option<str> {
+    if ordinal > 0 {
+        let index = ordinal.to_u64() - 1
+        if index >= libraries.len() || libraries[index] == "" { return .None }
+        return .Some(libraries[index].clone())
+    }
+    match ordinal { 0 => .Some("Self"), -1 => .Some("Main executable"), -2 => .Some("Flat lookup"), -3 => .Some("Weak lookup"), _ => .None }
+}
+
+priv fn mach_import_name(data: [u8], at: u64, end: u64) -> Option<SymbolName> {
+    if at >= end { return .None }
+    let stop = std.bytes.find_byte(data, at, std.num.min(end, at + SYMBOL_NAME_LIMIT + 1), 0)
+    if stop == at || stop >= end || stop > at + SYMBOL_NAME_LIMIT { return .None }
+    .Some(SymbolName { text: std.text.from_utf8_lossy(data[at..stop]), length: stop - at + 1 })
+}
+
+// A binding's segment ordinal refers to load-command order, not a sorted VA.
+priv fn mach_binding_location(data: [u8], image: MachImage, segment: u64, delta: u64, width: u64) -> Option<EhSpan> {
+    if segment >= image.ranges.len() { return .None }
+    let range = image.ranges[segment]
+    if range.name == "__LINKEDIT" || delta > range.memory_size || width > range.memory_size - delta || delta > range.raw_size || width > range.raw_size - delta || delta > std.u64.MAX - range.va { return .None }
+    let mapped = match eh_mapped_span(data, image.ranges, range.va + delta, width) { .Some(value) => value, .None => return .None }
+    if mapped.offset != range.raw_offset + delta { return .None }
+    // Raw aliasing would make the encoded slot ambiguous as well.
+    for i in 0..image.ranges.len() {
+        if i == segment { continue }
+        let other = image.ranges[i]
+        if other.raw_size == 0 { continue }
+        if other.raw_offset <= mapped.offset {
+            if mapped.offset - other.raw_offset < other.raw_size { return .None }
+        } else if other.raw_offset - mapped.offset < width { return .None }
+    }
+    .Some(mapped)
+}
+
+priv fn mach_import_entry(name: str, module: str, detail: str, address: u64, record: FileSpan, target: FileSpan) -> SymbolEntry {
+    SymbolEntry { name: name.clone(), module: module.clone(), category: 1, detail: detail.clone(), value: hex_value(address, 16), record_offset: record.offset,
+        record_length: record.length, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND }
+}
+
+priv struct MachBindState {
+    pub name: str
+    pub ordinal: i64
+    pub ordinal_valid: bool
+    pub segment: u64
+    pub delta: u64
+    pub kind: u64
+    pub flags: u64
+    pub addend: i64
+}
+
+priv fn mach_bind_state(weak: bool, lazy: bool) -> MachBindState {
+    MachBindState { name: "", ordinal: if weak { -3i64 } else { 0i64 }, ordinal_valid: weak, segment: std.u64.MAX, delta: 0,
+        kind: if lazy { 1u64 } else { 0u64 }, flags: 0, addend: 0 }
+}
+
+// Decode a complete opcode stream before publishing any of its records. This
+// avoids retaining a partial state machine result from a truncated stream.
+priv fn mach_bind_stream(data: [u8], image: MachImage, libraries: [str], span: FileSpan, stream: u64) -> Option<Vec<SymbolEntry>> {
+    let entries: Vec<SymbolEntry> = []
+    let state = mach_bind_state(stream == 1, stream == 2)
+    let cursor = span.offset
+    let end = cursor + span.length
+    let operations: u64 = 0
+    let terminated = false
+    while cursor < end {
+        if operations >= MACH_BIND_STEPS { return .None }
+        operations += 1
+        let opcode_at = cursor
+        let byte = data[cursor].to_u64()
+        cursor += 1
+        let opcode = byte & 240
+        let imm = byte & 15
+        if opcode == 0 {
+            if imm != 0 { return .None }
+            terminated = true
+            if stream == 2 { state = mach_bind_state(false, true); continue }
+            while cursor < end { if data[cursor] != 0 { return .None }; cursor += 1 }
+            break
+        }
+        terminated = false
+        if imm != 0 && (opcode == 0x20 || opcode == 0x60 || opcode == 0x80 || opcode == 0x90 || opcode == 0xa0 || opcode == 0xc0) { return .None }
+        if opcode == 0x10 { state.ordinal = imm.to_i64(); state.ordinal_valid = true }
+        else if opcode == 0x20 {
+            let value = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+            if value > libraries.len() { return .None }
+            state.ordinal = value.to_i64(); state.ordinal_valid = true
+        } else if opcode == 0x30 {
+            state.ordinal = if imm == 0 { 0i64 } else { imm.to_i64() - 16i64 }; state.ordinal_valid = true
+        } else if opcode == 0x40 {
+            if imm & ~9u64 != 0 { return .None }
+            let name = match mach_import_name(data, cursor, end) { .Some(value) => value, .None => return .None }
+            state.name = name.text; state.flags = imm; cursor += name.length
+        } else if opcode == 0x50 {
+            if imm < 1 || imm > 3 { return .None }; state.kind = imm
+        } else if opcode == 0x60 {
+            state.addend = match read_sleb(data, mut cursor, end, 64) { .Some(value) => value, .None => return .None }
+        } else if opcode == 0x70 {
+            if imm >= image.ranges.len() { return .None }
+            state.segment = imm
+            state.delta = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+        } else if opcode == 0x80 {
+            let delta = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+            if delta > std.u64.MAX - state.delta { return .None }; state.delta += delta
+        } else if opcode == 0x90 || opcode == 0xa0 || opcode == 0xb0 || opcode == 0xc0 {
+            let count: u64 = 1
+            let skip: u64 = 0
+            if opcode == 0xa0 { skip = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None } }
+            else if opcode == 0xb0 { skip = imm * 8 }
+            else if opcode == 0xc0 {
+                count = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+                skip = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => return .None }
+            }
+            if state.name == "" || !state.ordinal_valid || state.kind == 0 || count > MACH_BIND_RECORDS - entries.len() || skip > std.u64.MAX - 8 { return .None }
+            let module = match mach_library(libraries, state.ordinal) { .Some(value) => value, .None => return .None }
+            let width = if state.kind == 1 { 8u64 } else { 4u64 }
+            let label = if stream == 0 { "dyld bind" } else if stream == 1 { "dyld weak bind" } else { "dyld lazy bind" }
+            let kind = if state.kind == 1 { "Pointer slot" } else if state.kind == 2 { "Absolute 32-bit binding" } else { "PC-relative 32-bit binding" }
+            let detail = "${kind} · ${label} · Addend ${state.addend}${if state.flags & 1 != 0 { " · Weak import" } else { "" }}"
+            for i in 0..count {
+                let mapped = match mach_binding_location(data, image, state.segment, state.delta, width) { .Some(value) => value, .None => return .None }
+                entries.push(mach_import_entry(state.name, module, detail, mapped.va,
+                    FileSpan { offset: opcode_at, length: cursor - opcode_at }, FileSpan { offset: mapped.offset, length: width }))
+                let step = skip + 8
+                if step > std.u64.MAX - state.delta { return .None }; state.delta += step
+            }
+        } else { return .None }
+    }
+    if !terminated { .None } else { .Some(entries) }
+}
+
+priv fn mach_classic_imports(mut scan: SymbolScan, data: [u8], header: MachHeader, commands: [FileSpan], image: MachImage, libraries: [str]) -> bool {
+    let found = false
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        if kind != 0x22 && kind != 0x80000022 { continue }
+        if found { symbol_warning(mut scan, "Multiple Mach-O dyld-info commands; binding streams are ambiguous."); return false }
+        found = true
+    }
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        if kind != 0x22 && kind != 0x80000022 { continue }
+        if command.length < 48 { symbol_warning(mut scan, "Truncated Mach-O dyld-info command."); return false }
+        let spans: Vec<FileSpan> = []
+        for stream in 0..3u64 {
+            let at = command.offset + 16 + stream * 8
+            let span = FileSpan { offset: number(data, at, 4, true), length: number(data, at + 4, 4, true) }
+            if span.length == 0 { spans.push(empty_span()); continue }
+            if span.length > MACH_BIND_BYTES || !mach_linkedit_region(data, image.ranges, span.offset, span.length) {
+                symbol_warning(mut scan, "Invalid or oversized Mach-O binding stream backing."); spans.push(empty_span()); continue
+            }
+            let overlap = false
+            for other in spans { if mach_span_overlap(span, other) { overlap = true } }
+            if overlap { symbol_warning(mut scan, "Overlapping Mach-O binding streams."); return false }
+            spans.push(span)
+        }
+        for stream in 0..spans.len() {
+            if spans[stream].length == 0 { continue }
+            let entries = match mach_bind_stream(data, image, libraries, spans[stream], stream) {
+                .Some(value) => value, .None => { symbol_warning(mut scan, "Invalid, unsupported or oversized Mach-O binding opcode stream was skipped."); continue }
+            }
+            for entry in entries { if collect_symbol(mut scan, entry.clone()) { return true } }
+        }
+    }
+    false
+}
