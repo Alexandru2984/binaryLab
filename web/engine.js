@@ -164,6 +164,10 @@ export class BinaryEngine {
         return this.nativeIndex(buffer, this.exports.bl_elf_unwind_functions);
     }
 
+    nativeMachUnwind(buffer) {
+        return this.nativeIndex(buffer, this.exports.bl_mach_unwind);
+    }
+
     nativeMachStarts(buffer) {
         return this.nativeIndex(buffer, this.exports.bl_mach_starts);
     }

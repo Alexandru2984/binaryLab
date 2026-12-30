@@ -1,0 +1,208 @@
+namespace binarylab
+
+priv const MACH_TRIE_BYTES: u64 = 16777216
+priv const MACH_TRIE_NODES: u64 = 32768
+priv const MACH_TRIE_EDGES: u64 = 131072
+priv const MACH_TRIE_DEPTH: u64 = 128
+
+// Link-edit metadata must be completely backed by one __LINKEDIT segment.
+// A second segment overlapping the raw range makes the metadata ambiguous.
+priv fn mach_linkedit_region(data: [u8], ranges: [ImageRange], offset: u64, length: u64) -> bool {
+    if length == 0 || !contains_range(data, offset, length) { return false }
+    let owners: u64 = 0
+    for range in ranges {
+        if range.raw_size == 0 || !address_fits(range.raw_offset, range.raw_size, std.u64.MAX) { continue }
+        if range.raw_offset <= offset {
+            if offset - range.raw_offset >= range.raw_size { continue }
+        } else if range.raw_offset - offset >= length { continue }
+        if range.name != "__LINKEDIT" || range.raw_offset > offset || length > range.raw_size - (offset - range.raw_offset) { return false }
+        owners += 1
+    }
+    owners == 1
+}
+
+priv fn mach_export_span(data: [u8], header: MachHeader, commands: [FileSpan], ranges: [ImageRange], mut warnings: Vec<str>) -> Option<FileSpan> {
+    let found = empty_span()
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        let at: u64 = 0
+        if kind == 0x80000033 { if command.length < 16 { image_warning(mut warnings, "Truncated Mach-O exports-trie command."); return .None }; at = command.offset + 8 }
+        else if kind == 0x22 || kind == 0x80000022 { if command.length < 48 { image_warning(mut warnings, "Truncated Mach-O dyld-info command."); return .None }; at = command.offset + 40 }
+        else { continue }
+        let offset = number(data, at, 4, header.little)
+        let length = number(data, at + 4, 4, header.little)
+        if length == 0 { continue }
+        if found.length != 0 && (found.offset != offset || found.length != length) {
+            image_warning(mut warnings, "Conflicting Mach-O export-trie declarations.")
+            return .None
+        }
+        if length > MACH_TRIE_BYTES || !mach_linkedit_region(data, ranges, offset, length) {
+            image_warning(mut warnings, "Mach-O export trie has invalid or oversized link-edit backing.")
+            return .None
+        }
+        found = FileSpan { offset: offset, length: length }
+    }
+    if found.length == 0 { .None } else { .Some(found) }
+}
+
+priv fn mach_dylib_names(data: [u8], header: MachHeader, commands: [FileSpan]) -> Vec<str> {
+    let result: Vec<str> = []
+    for command in commands {
+        let kind = number(data, command.offset, 4, header.little)
+        if kind != 12 && kind != 0x80000018 && kind != 0x8000001f && kind != 0x80000023 && kind != 0x20 { continue }
+        let name = ""
+        if command.length >= 24 {
+            let offset = number(data, command.offset + 8, 4, header.little)
+            if offset >= 24 && offset < command.length {
+                match symbol_name(data, command.offset + offset, command.length - offset) { .Some(value) => { name = value.text }, .None => {} }
+            }
+        }
+        result.push(name)
+    }
+    result
+}
+
+priv struct MachExportTarget {
+    pub span: FileSpan
+    pub detail: str
+}
+
+priv fn mach_export_target(data: [u8], image: MachImage, address: u64) -> MachExportTarget {
+    let result = MachExportTarget { span: empty_span(), detail: "Unmapped" }
+    let mapped = match eh_mapped_span(data, image.ranges, address, 1) { .Some(value) => value, .None => return result }
+    result.span = FileSpan { offset: mapped.offset, length: 1 }
+    result.detail = "Data"
+    let found: u64 = 0
+    for section in image.sections {
+        if !section.backed || section.size == 0 || address < section.address || address - section.address >= section.size { continue }
+        if section.offset + (address - section.address) != mapped.offset { continue }
+        found += 1
+        if found > 1 { result.detail = "Ambiguous section"; return result }
+        result.detail = "${if section.code && mapped.executable { "Code" } else { "Data" }} · ${section.segment},${section.name}"
+    }
+    result
+}
+
+priv fn mach_trie_terminal(mut scan: SymbolScan, data: [u8], header: MachHeader, image: MachImage, libraries: [str], name: str, record: u64, mut cursor: u64, end: u64) -> bool {
+    let flags = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed Mach-O export terminal flags."); return false } }
+    let kind = flags & 3
+    if flags & ~31u64 != 0 || kind == 3 || name == "" {
+        symbol_warning(mut scan, "Unsupported Mach-O export-trie terminal flags or name.")
+        return false
+    }
+    let value = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed Mach-O export terminal value."); return false } }
+    let detail = ""
+    let module = ""
+    let encoded = ""
+    let target = empty_span()
+    let width = if header.wide { 16u64 } else { 8u64 }
+    let limit = if header.wide { std.u64.MAX } else { 4294967295u64 }
+    if flags & 8 != 0 {
+        if kind != 0 || flags & 16 != 0 || value == 0 || value > libraries.len() || cursor >= end {
+            symbol_warning(mut scan, "Invalid Mach-O re-export ordinal or terminal.")
+            return false
+        }
+        // An empty import name means the same symbol in the dependency.
+        let imported = std.bytes.find_byte(data, cursor, std.num.min(end, cursor + SYMBOL_NAME_LIMIT + 1), 0)
+        if imported >= end || imported >= cursor + SYMBOL_NAME_LIMIT + 1 || imported + 1 != end {
+            symbol_warning(mut scan, "Invalid Mach-O re-export name.")
+            return false
+        }
+        let alias = if imported == cursor { name.clone() } else { std.text.from_utf8_lossy(data[cursor..imported]) }
+        module = libraries[value - 1].clone()
+        encoded = "Ordinal ${value}"
+        detail = "Forwarder to ${alias} · dyld export trie"
+    } else {
+        let resolver = ""
+        if flags & 16 != 0 {
+            if kind != 0 || !image.has_base { symbol_warning(mut scan, "Invalid Mach-O stub/resolver terminal."); return false }
+            let offset = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed Mach-O resolver address."); return false } }
+            if image.base > limit || offset > limit - image.base {
+                symbol_warning(mut scan, "Mach-O resolver address overflows."); return false
+            }
+            resolver = " · Resolver ${hex_value(image.base + offset, width)}"
+        }
+        if cursor != end { symbol_warning(mut scan, "Unexpected bytes in a Mach-O export terminal."); return false }
+        if kind == 2 {
+            if value > limit { symbol_warning(mut scan, "Mach-O absolute export exceeds its address width."); return false }
+            encoded = hex_value(value, width)
+            detail = "Absolute · dyld export trie"
+        } else {
+            if !image.has_base || image.base > limit || value > limit - image.base { symbol_warning(mut scan, "Mach-O export address has no valid image base."); return false }
+            let address = image.base + value
+            encoded = hex_value(address, width)
+            let mapped = mach_export_target(data, image, address)
+            target = mapped.span
+            detail = if kind == 1 { "Thread-local · dyld export trie" } else { "${mapped.detail} · dyld export trie${resolver}" }
+        }
+    }
+    if flags & 4 != 0 { detail.push(" · Weak definition") }
+    collect_symbol(mut scan, SymbolEntry { name: name.clone(), module: module, category: 2, detail: detail, value: encoded,
+        record_offset: record, record_length: end - record, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND })
+}
+
+priv struct MachTrieNode {
+    pub offset: u64
+    pub prefix: str
+    pub parent: u64
+    pub depth: u64
+}
+
+// Traverse encoded paths, not just unique node offsets: a shared subtree may
+// represent distinct valid prefixes. Bound both the paths and the edge work.
+priv fn mach_export_symbols(mut scan: SymbolScan, data: [u8], header: MachHeader, commands: [FileSpan], image: MachImage) {
+    let span = match mach_export_span(data, header, commands, image.ranges, mut scan.page.warnings) { .Some(value) => value, .None => return }
+    if !image.sections_reliable {
+        symbol_warning(mut scan, "Mach-O export trie requires a complete segment and section map.")
+        return
+    }
+    let libraries = mach_dylib_names(data, header, commands)
+    let end = span.offset + span.length
+    let nodes: Vec<MachTrieNode> = [MachTrieNode { offset: 0, prefix: "", parent: std.u64.MAX, depth: 0 }]
+    let index: u64 = 0
+    let edges: u64 = 0
+    while index < nodes.len() && edges < MACH_TRIE_EDGES {
+        let node_offset = nodes[index].offset
+        let prefix = nodes[index].prefix.clone()
+        let depth = nodes[index].depth
+        let parent = index
+        index += 1
+        let at = span.offset + node_offset
+        let cursor = at
+        let terminal_size = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed Mach-O export-trie node."); continue } }
+        if terminal_size > end - cursor || cursor + terminal_size >= end { symbol_warning(mut scan, "Truncated Mach-O export-trie terminal or child count."); continue }
+        let terminal_end = cursor + terminal_size
+        if terminal_size != 0 && mach_trie_terminal(mut scan, data, header, image, libraries, prefix, at, mut cursor, terminal_end) { return }
+        cursor = terminal_end
+        let count = data[cursor].to_u64()
+        cursor += 1
+        for i in 0..count {
+            if edges >= MACH_TRIE_EDGES { symbol_warning(mut scan, "Mach-O export-trie edge limit reached."); return }
+            edges += 1
+            if cursor >= end { symbol_warning(mut scan, "Truncated Mach-O export-trie edge."); break }
+            let name_end = std.bytes.find_byte(data, cursor, std.num.min(end, cursor + SYMBOL_NAME_LIMIT + 1), 0)
+            if name_end >= end || name_end >= cursor + SYMBOL_NAME_LIMIT + 1 || name_end == cursor {
+                symbol_warning(mut scan, "Malformed or oversized Mach-O export-trie edge name.")
+                break
+            }
+            let suffix = std.text.from_utf8_lossy(data[cursor..name_end])
+            cursor = name_end + 1
+            let child = match read_uleb64(data, mut cursor, end) { .Some(value) => value, .None => { symbol_warning(mut scan, "Malformed Mach-O export-trie child offset."); break } }
+            if child == 0 || child >= span.length { symbol_warning(mut scan, "Invalid Mach-O export-trie child offset."); continue }
+            if prefix.len() + suffix.len() > SYMBOL_NAME_LIMIT || depth >= MACH_TRIE_DEPTH {
+                symbol_warning(mut scan, "Mach-O export-trie name or depth limit reached."); continue
+            }
+            let ancestor = parent
+            let cycle = false
+            while ancestor != std.u64.MAX {
+                if nodes[ancestor].offset == child { cycle = true; break }
+                ancestor = nodes[ancestor].parent
+            }
+            if cycle { symbol_warning(mut scan, "Cyclic Mach-O export-trie path was skipped."); continue }
+            if nodes.len() >= MACH_TRIE_NODES { symbol_warning(mut scan, "Mach-O export-trie node limit reached."); continue }
+            let name = prefix.clone()
+            name.push(suffix)
+            nodes.push(MachTrieNode { offset: child, prefix: name, parent: parent, depth: depth + 1 })
+        }
+    }
+}

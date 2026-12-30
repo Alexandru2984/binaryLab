@@ -1,0 +1,208 @@
+namespace binarylab
+
+priv const MACH_UNWIND_BYTES: u64 = 16777216
+priv const MACH_UNWIND_ENTRIES: u64 = 16384
+priv const MACH_UNWIND_PAGES: u64 = 4096
+
+@derive(std.Json)
+pub struct MachUnwindRange {
+    pub begin_va: str
+    pub end_va: str
+    pub record_va: str
+    pub record_offset: u64
+    pub record_length: u64
+    pub target_offset: u64
+    pub target_length: u64
+    pub encoding: str
+    pub fragment: bool
+}
+
+@derive(std.Json)
+pub struct MachUnwindReport {
+    pub entries: Vec<MachUnwindRange>
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+priv struct MachUnwindEntry {
+    pub begin: u64
+    pub encoding: u64
+    pub record: u64
+    pub length: u64
+}
+
+priv fn mach_unwind_array(size: u64, start: u64, count: u64, stride: u64) -> bool {
+    count == 0 || (start >= 28 && start <= size && count <= (size - start) / stride)
+}
+
+priv fn mach_unwind_overlap(a: FileSpan, b: FileSpan) -> bool {
+    a.length > 0 && b.length > 0 && a.offset < b.offset + b.length && b.offset < a.offset + a.length
+}
+
+priv fn mach_unwind_page(data: [u8], page: FileSpan, begin: u64, end: u64, common: FileSpan, little: bool) -> Option<Vec<MachUnwindEntry>> {
+    if page.length < 8 { return .None }
+    let at = page.offset
+    let kind = number(data, at, 4, little)
+    let entry = number(data, at + 4, 2, little)
+    let count = number(data, at + 6, 2, little)
+    let stride = if kind == 2 { 8u64 } else { 4u64 }
+    if kind != 2 && kind != 3 { return .None }
+    let header = if kind == 2 { 8u64 } else { 12u64 }
+    if page.length < header || entry < header || entry > page.length || count == 0 || count > (page.length - entry) / stride { return .None }
+    let locals = empty_span()
+    if kind == 3 {
+        let local_offset = number(data, at + 8, 2, little)
+        let local_count = number(data, at + 10, 2, little)
+        if common.length / 4 + local_count > 256 { return .None }
+        if local_count > 0 {
+            if local_offset < header || local_offset > page.length || local_count > (page.length - local_offset) / 4 { return .None }
+            locals = FileSpan { offset: at + local_offset, length: local_count * 4 }
+            if mach_unwind_overlap(locals, FileSpan { offset: at + entry, length: count * stride }) { return .None }
+        }
+    }
+    let records: Vec<MachUnwindEntry> = []
+    let previous: u64 = 0
+    for i in 0..count {
+        let record = at + entry + i * stride
+        let word = number(data, record, 4, little)
+        let start = word
+        let encoding: u64 = 0
+        if kind == 2 { encoding = number(data, record + 4, 4, little) }
+        else {
+            let index = word >> 24
+            start = begin + (word & 0x00ffffff)
+            if index < common.length / 4 { encoding = number(data, common.offset + index * 4, 4, little) }
+            else {
+                let local = index - common.length / 4
+                if local >= locals.length / 4 { return .None }
+                encoding = number(data, locals.offset + local * 4, 4, little)
+            }
+        }
+        if start < begin || start >= end || (i == 0 && start != begin) || (i > 0 && start <= previous) { return .None }
+        previous = start
+        records.push(MachUnwindEntry { begin: start, encoding: encoding, record: record, length: stride })
+    }
+    .Some(records)
+}
+
+priv fn mach_unwind_code(data: [u8], image: MachImage, address: u64, length: u64) -> Option<FileSpan> {
+    let mapped = match eh_mapped_span(data, image.ranges, address, length) { .Some(value) => value, .None => return .None }
+    if !mapped.executable { return .None }
+    let count: u64 = 0
+    for section in image.sections {
+        if section.size == 0 { continue }
+        if section.address <= address {
+            if address - section.address >= section.size { continue }
+        } else if section.address - address >= length { continue }
+        if !section.code || section.address > address { return .None }
+        let delta = address - section.address
+        if length > section.size - delta || section.offset + delta != mapped.offset { return .None }
+        count += 1
+    }
+    if count != 1 { .None } else { .Some(FileSpan { offset: mapped.offset, length: length }) }
+}
+
+priv fn mach_unwind_section(data: [u8], image: MachImage, mut warnings: Vec<str>) -> Option<EhSpan> {
+    let found = EhSpan { va: 0, offset: 0, length: 0, executable: false }
+    for section in image.sections {
+        if section.segment != "__TEXT" || section.name != "__unwind_info" { continue }
+        if !section.backed || section.size < 28 || section.size > MACH_UNWIND_BYTES || found.length != 0 {
+            image_warning(mut warnings, "Invalid or ambiguous Mach-O compact-unwind section.")
+            return .None
+        }
+        let mapped = match eh_mapped_span(data, image.ranges, section.address, section.size) { .Some(value) => value, .None => { image_warning(mut warnings, "Mach-O compact-unwind section has no unique backing."); return .None } }
+        if mapped.offset != section.offset { image_warning(mut warnings, "Mach-O compact-unwind section backing disagrees with its address."); return .None }
+        found = EhSpan { va: section.address, offset: section.offset, length: section.size, executable: mapped.executable }
+    }
+    if found.length == 0 { .None } else { .Some(found) }
+}
+
+priv fn mach_unwind(data: [u8]) -> MachUnwindReport {
+    let report = MachUnwindReport { entries: [], warnings: [] }
+    let header = match mach_header(data) { .Some(value) => value, .None => return report }
+    if !header.wide || !header.little || (header.machine != 0x01000007 && header.machine != 0x0100000c) || (header.kind != 2 && header.kind != 6 && header.kind != 8) { return report }
+    let commands = mach_commands(data, header, mut report.warnings)
+    let image = mach_image(data, header, commands, mut report.warnings)
+    if !image.has_base { return report }
+    if !image.sections_reliable { image_warning(mut report.warnings, "Mach-O compact unwind requires a complete segment and section map."); return report }
+    let section = match mach_unwind_section(data, image, mut report.warnings) { .Some(value) => value, .None => return report }
+    let at = section.offset
+    if number(data, at, 4, true) != 1 { image_warning(mut report.warnings, "Unsupported Mach-O compact-unwind section version."); return report }
+    let common_offset = number(data, at + 4, 4, true)
+    let common_count = number(data, at + 8, 4, true)
+    let personality_offset = number(data, at + 12, 4, true)
+    let personality_count = number(data, at + 16, 4, true)
+    let index_offset = number(data, at + 20, 4, true)
+    let index_count = number(data, at + 24, 4, true)
+    if common_count > 256 || personality_count > 3 || index_count < 2 || index_count > MACH_UNWIND_PAGES + 1 ||
+        !mach_unwind_array(section.length, common_offset, common_count, 4) || !mach_unwind_array(section.length, personality_offset, personality_count, 4) ||
+        !mach_unwind_array(section.length, index_offset, index_count, 12) {
+        image_warning(mut report.warnings, "Invalid or oversized Mach-O compact-unwind index arrays.")
+        return report
+    }
+    let common = FileSpan { offset: at + if common_count > 0 { common_offset } else { 0u64 }, length: common_count * 4 }
+    let personalities = FileSpan { offset: at + if personality_count > 0 { personality_offset } else { 0u64 }, length: personality_count * 4 }
+    let index = FileSpan { offset: at + index_offset, length: index_count * 12 }
+    if mach_unwind_overlap(common, personalities) || mach_unwind_overlap(common, index) || mach_unwind_overlap(personalities, index) {
+        image_warning(mut report.warnings, "Overlapping Mach-O compact-unwind arrays.")
+        return report
+    }
+    let tables_end = std.num.max(index.offset + index.length, std.num.max(common.offset + common.length, personalities.offset + personalities.length)) - at
+    let previous_function: u64 = 0
+    let previous_page: u64 = 0
+    let previous_lsda: u64 = 0
+    let first_page = number(data, index.offset + 4, 4, true)
+    let first_lsda = number(data, index.offset + 8, 4, true)
+    for i in 0..index_count {
+        let entry = index.offset + i * 12
+        let function = number(data, entry, 4, true)
+        let page = number(data, entry + 4, 4, true)
+        let lsda = number(data, entry + 8, 4, true)
+        let sentinel = i + 1 == index_count
+        let lsda_valid = if first_lsda == 0 { lsda == 0 } else { lsda >= tables_end && lsda <= first_page && (i == 0 || (lsda >= previous_lsda && (lsda - previous_lsda) % 8 == 0)) }
+        if (i > 0 && function <= previous_function) || !lsda_valid ||
+            (sentinel && page != 0) || (!sentinel && (page < tables_end || page >= section.length || (i > 0 && page <= previous_page))) {
+            image_warning(mut report.warnings, "Invalid Mach-O compact-unwind first-level index or sentinel.")
+            return report
+        }
+        previous_function = function
+        previous_page = page
+        previous_lsda = lsda
+    }
+    let scanned: u64 = 0
+    for i in 0..index_count - 1 {
+        let entry = index.offset + i * 12
+        let begin = number(data, entry, 4, true)
+        let end = number(data, entry + 12, 4, true)
+        let start = number(data, entry + 4, 4, true)
+        let next_page = number(data, entry + 16, 4, true)
+        let page_end = std.num.min(section.length, std.num.min(start + 4096, if next_page == 0 { section.length } else { next_page }))
+        let page = FileSpan { offset: at + start, length: page_end - start }
+        let records = match mach_unwind_page(data, page, begin, end, common, true) { .Some(value) => value, .None => { image_warning(mut report.warnings, "Invalid Mach-O compact-unwind second-level page was skipped."); continue } }
+        if records.len() > MACH_UNWIND_ENTRIES - scanned { image_warning(mut report.warnings, "Mach-O compact-unwind entry limit reached."); break }
+        scanned += records.len()
+        for j in 0..records.len() {
+            let record = records[j]
+            let stop = if j + 1 < records.len() { records[j + 1].begin } else { end }
+            let mode = (record.encoding >> 24) & 15
+            if mode == 0 { continue }
+            if mode > 4 || (header.machine == 0x0100000c && mode == 1) { image_warning(mut report.warnings, "Unsupported Mach-O compact-unwind encoding was skipped."); continue }
+            if stop > std.u64.MAX - image.base { image_warning(mut report.warnings, "Mach-O compact-unwind function address overflows."); continue }
+            let address = image.base + record.begin
+            let length = stop - record.begin
+            let mapped = match mach_unwind_code(data, image, address, length) { .Some(value) => value, .None => { image_warning(mut report.warnings, "Mach-O compact-unwind range has no unique executable section backing."); continue } }
+            report.entries.push(MachUnwindRange { begin_va: hex_value(address, 16), end_va: hex_value(image.base + stop, 16),
+                record_va: hex_value(section.va + (record.record - at), 16), record_offset: record.record, record_length: record.length,
+                target_offset: mapped.offset, target_length: length, encoding: hex_value(record.encoding, 8), fragment: record.encoding & 0x80000000 != 0 })
+        }
+    }
+    report
+}
+
+@export("bl_mach_unwind") pub fn export_mach_unwind(data: [u8], mut out: [u8]) -> u32 {
+    let encoded = std.json.encode(mach_unwind(data))
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out[..bytes.len()], bytes)
+    bytes.len().to_u32()
+}

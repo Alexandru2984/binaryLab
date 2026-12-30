@@ -5,6 +5,7 @@ use gimli::{
 };
 use object::{Object, ObjectSection};
 use serde::Serialize;
+use std::{borrow::Cow, io::Read};
 
 const MAX_FILE: usize = 64 * 1024 * 1024;
 const MAX_DEBUG_BYTES: usize = 32 * 1024 * 1024;
@@ -24,6 +25,8 @@ struct Catalog {
     linked: bool,
     units: usize,
     dies: usize,
+    compressed_sections: usize,
+    debug_bytes: usize,
     functions: Vec<Function>,
     types: Vec<TypeEntry>,
     lines: Vec<Line>,
@@ -379,6 +382,79 @@ fn scan_lines<'a>(
     Ok(())
 }
 
+// Allocate exactly the advertised, already bounded output. Verify the stream
+// terminates, consumes all compressed bytes, and matches its declared length.
+// This also rejects decompression bombs with forged section-size headers.
+fn decompress_section(
+    data: object::CompressedData<'_>,
+    remaining: usize,
+) -> Result<Cow<'_, [u8]>, &'static str> {
+    if data.format == object::CompressionFormat::None {
+        if data.data.len() > remaining {
+            return Err("DWARF section byte limit was reached.");
+        }
+        return Ok(Cow::Borrowed(data.data));
+    }
+    let size = usize::try_from(data.uncompressed_size)
+        .map_err(|_| "DWARF section byte limit was reached.")?;
+    if size > remaining {
+        return Err("DWARF section byte limit was reached.");
+    }
+    let mut output = Vec::new();
+    // One extra byte detects a forged smaller length, and permits a decoder
+    // to consume any stream trailer after producing the declared output.
+    output
+        .try_reserve_exact(size + 1)
+        .map_err(|_| "Could not allocate the bounded DWARF section.")?;
+    output.resize(size + 1, 0);
+    match data.format {
+        object::CompressionFormat::Zlib => {
+            let mut decoder = flate2::Decompress::new(true);
+            let status = decoder
+                .decompress(data.data, &mut output, flate2::FlushDecompress::Finish)
+                .map_err(|_| "Invalid zlib-compressed DWARF section.")?;
+            if status != flate2::Status::StreamEnd
+                || decoder.total_in() != data.data.len() as u64
+                || decoder.total_out() != size as u64
+            {
+                return Err("Compressed DWARF section size or stream termination is invalid.");
+            }
+        }
+        object::CompressionFormat::Zstandard => {
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                data.data,
+                MAX_DEBUG_BYTES as u64,
+            )
+            .map_err(|_| "Invalid or oversized Zstandard DWARF frame.")?;
+            decoder
+                .read_exact(&mut output[..size])
+                .map_err(|_| "Truncated or malformed Zstandard DWARF section.")?;
+            if decoder
+                .read(&mut output[size..])
+                .map_err(|_| "Invalid Zstandard DWARF trailer.")?
+                != 0
+            {
+                return Err("Compressed DWARF section size or stream termination is invalid.");
+            }
+            let (remaining_input, frame) = decoder.into_parts();
+            if !remaining_input.is_empty()
+                || !frame.is_finished()
+                || (frame.content_size() != 0 && frame.content_size() != size as u64)
+            {
+                return Err("Compressed DWARF section size or stream termination is invalid.");
+            }
+            if let Some(expected) = frame.get_checksum_from_data() {
+                if frame.get_calculated_checksum() != Some(expected) {
+                    return Err("Zstandard DWARF checksum mismatch.");
+                }
+            }
+        }
+        _ => return Err("Unsupported DWARF compression format."),
+    }
+    output.truncate(size);
+    Ok(Cow::Owned(output))
+}
+
 fn parse(bytes: &[u8]) -> Catalog {
     let mut catalog = Catalog::default();
     let Ok(file) = object::File::parse(bytes) else {
@@ -402,39 +478,51 @@ fn parse(bytes: &[u8]) -> Catalog {
     };
     let mut section_bytes = 0usize;
     let mut has_info = false;
-    let dwarf = Dwarf::load(|id| -> gimli::Result<R<'_>> {
-        let Some(section) = file.section_by_name(id.name()) else {
-            return Ok(R::new(&[], endian));
+    let sections = gimli::DwarfSections::load(|id| -> gimli::Result<Cow<'_, [u8]>> {
+        let section = file.section_by_name(id.name()).or_else(|| {
+            // Legacy GNU compression changes the section name rather than
+            // setting SHF_COMPRESSED. Object exposes the GNU container once
+            // its actual section name is resolved.
+            let suffix = id.name().strip_prefix(".debug_")?;
+            file.section_by_name(&format!(".zdebug_{suffix}"))
+        });
+        let Some(section) = section else {
+            return Ok(Cow::Borrowed(&[]));
         };
         let Ok(data) = section.compressed_data() else {
             warning(&mut catalog, "Invalid DWARF section data.");
-            return Ok(R::new(&[], endian));
+            return Ok(Cow::Borrowed(&[]));
         };
-        if data.format != object::CompressionFormat::None {
-            warning(
-                &mut catalog,
-                "Compressed DWARF sections are outside the current decoder.",
-            );
-            return Ok(R::new(&[], endian));
+        let compressed = data.format != object::CompressionFormat::None;
+        let bytes = match decompress_section(data, MAX_DEBUG_BYTES - section_bytes) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                if message == "DWARF section byte limit was reached." {
+                    catalog.limited = true;
+                }
+                warning(&mut catalog, message);
+                return Ok(Cow::Borrowed(&[]));
+            }
+        };
+        section_bytes += bytes.len();
+        catalog.debug_bytes = section_bytes;
+        if compressed {
+            catalog.compressed_sections += 1;
         }
-        if data.data.len() > MAX_DEBUG_BYTES - section_bytes {
-            catalog.limited = true;
-            return Ok(R::new(&[], endian));
-        }
-        section_bytes += data.data.len();
-        if id == gimli::SectionId::DebugInfo && !data.data.is_empty() {
+        if id == gimli::SectionId::DebugInfo && !bytes.is_empty() {
             has_info = true;
         }
-        Ok(R::new(data.data, endian))
+        Ok(bytes)
     });
-    let Ok(dwarf) = dwarf else {
+    let Ok(sections) = sections else {
         warning(&mut catalog, "Could not load DWARF sections.");
         return catalog;
     };
+    let dwarf = sections.borrow(|section| R::new(section.as_ref(), endian));
     if !has_info {
         warning(
             &mut catalog,
-            "No embedded, uncompressed DWARF compilation units were found.",
+            "No usable embedded DWARF compilation units were found.",
         );
         return catalog;
     }

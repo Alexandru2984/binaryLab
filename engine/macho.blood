@@ -75,6 +75,9 @@ priv struct MachImage {
 
 priv fn mach_image(data: [u8], header: MachHeader, commands: [FileSpan], mut warnings: Vec<str>) -> MachImage {
     let image = MachImage { ranges: [], sections: [], base: 0, has_base: false, sections_reliable: true, entry: "" }
+    if commands.len() != number(data, 16, 4, header.little) || (commands.len() > 0 && commands[commands.len() - 1].offset + commands[commands.len() - 1].length != header.size + number(data, 20, 4, header.little)) {
+        image.sections_reliable = false
+    }
     let word = if header.wide { 8u64 } else { 4u64 }
     let segment_size = if header.wide { 72u64 } else { 56u64 }
     let section_size = if header.wide { 80u64 } else { 68u64 }
@@ -108,7 +111,7 @@ priv fn mach_image(data: [u8], header: MachHeader, commands: [FileSpan], mut war
         if name == "__TEXT" && !image.has_base {
             image.base = va; image.has_base = true; text_offset = file_offset; text_size = std.num.min(file_size, virtual_size)
         }
-        if count > MACH_SECTION_LIMIT - image.sections.len() { image_warning(mut warnings, "Only the first 512 Mach-O sections are scanned.") }
+        if count > MACH_SECTION_LIMIT - image.sections.len() { image.sections_reliable = false; image_warning(mut warnings, "Only the first 512 Mach-O sections are scanned.") }
         for i in 0..std.num.min(count, MACH_SECTION_LIMIT - image.sections.len()) {
             let p = at + segment_size + i * section_size
             let address = number(data, p + 32, word, header.little)
@@ -280,8 +283,9 @@ priv fn mach_symbols(mut scan: SymbolScan, data: [u8]) {
             if collect_symbol(mut scan, SymbolEntry { name: name, module: "", category: category, detail: detail, value: hex_value(value, word * 2),
                 record_offset: p, record_length: stride, target_offset: target.offset, target_length: target.length, declared_size: 0, function_index: NOT_FOUND }) { return }
         }
-        return
+        break
     }
+    mach_export_symbols(mut scan, data, header, commands, image)
 }
 
 @derive(std.Json)
